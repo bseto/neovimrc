@@ -1,0 +1,55 @@
+/* Moonlight: a Moonlight II-style palette. Dark is the main mode; light is a
+   readable companion. --cos-* tokens color the Chief of Staff board. */
+:root,
+.light {
+  --canvas: #f4f5fb;
+  --ink: #222436;
+  --sidebar: #e9ebf5;
+  --primary: #3e63dd;
+  --primary-foreground: #ffffff;
+  --muted-foreground: color-mix(in oklch, var(--ink) 70%, var(--canvas));
+  --subtle-foreground: color-mix(in oklch, var(--ink) 58%, var(--canvas));
+  --readback-foreground: color-mix(in oklch, var(--ink) 64%, var(--canvas));
+  --destructive: #d6334a;
+  --destructive-foreground: #ffffff;
+  --destructive-text: #b4233a;
+  --warning: #b26b00;
+  --warning-text: #8a5300;
+  --attention: #c2531a;
+  --success: #4b7a1c;
+  --diff-added: #4b7a1c;
+  --diff-removed: #d6334a;
+  --pr-merged: #7a4cd9;
+  --file-accent: #0b7a99;
+  --cos-needs: #c2531a;
+  --cos-running: #0b7a99;
+  --cos-idle: #7a4cd9;
+  --cos-ok: #4b7a1c;
+  --cos-bad: #b4233a;
+  --cos-pr: #1e5bc6;
+}
+
+.dark {
+  --canvas: #222436;
+  --ink: #c8d3f5;
+  --sidebar: #1e2030;
+  --primary: #82aaff;
+  --primary-foreground: #1e2030;
+  --destructive: #ff757f;
+  --destructive-foreground: #1e2030;
+  --destructive-text: #ff98a4;
+  --warning: #ffc777;
+  --warning-text: #ffc777;
+  --attention: #ff966c;
+  --success: #c3e88d;
+  --diff-added: #c3e88d;
+  --diff-removed: #ff757f;
+  --pr-merged: #c099ff;
+  --file-accent: #86e1fc;
+  --cos-needs: #ff966c;
+  --cos-running: #86e1fc;
+  --cos-idle: #c099ff;
+  --cos-ok: #c3e88d;
+  --cos-bad: #ff757f;
+  --cos-pr: #82aaff;
+}
