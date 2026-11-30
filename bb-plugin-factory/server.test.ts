@@ -2,10 +2,11 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createFakePluginHost } from "@get-bb/plugin-sdk/testing";
-import { mkdtemp, realpath, writeFile } from "node:fs/promises";
+import { execFileSync } from "node:child_process";
+import { mkdir, mkdtemp, realpath, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import plugin from "./server.ts";
+import plugin, { isDirty } from "./server.ts";
 import type { Board, Ticket } from "./lib/factory.ts";
 
 const NEEDS = ["--kind", "decide", "--question", "A or B?", "--why", "Both work.", "--where", "Build passes; the API choice is blocked.", "--headline", "Waiting on user: A or B"];
@@ -369,4 +370,16 @@ test("own-repo build pass: reload is queued, and no verifier spawns before it", 
   } finally {
     if (saved === undefined) delete process.env.BB_CLI; else process.env.BB_CLI = saved;
   }
+});
+
+test("isDirty ignores bb-plugin-factory/*/docs; any other file is dirty", async () => {
+  const repo = await realpath(await mkdtemp(join(tmpdir(), "factory-dirty-")));
+  const sh = (a: string[]) => execFileSync("git", ["-c", "commit.gpgsign=false", "-c", "user.name=t", "-c", "user.email=t@t", ...a], { cwd: repo });
+  sh(["init", "-q"]);
+  sh(["commit", "-q", "--allow-empty", "-m", "init"]);
+  await mkdir(join(repo, "bb-plugin-factory/x/docs"), { recursive: true });
+  await writeFile(join(repo, "bb-plugin-factory/x/docs/F-1-r.md"), "doc");
+  assert.equal(await isDirty(repo), false);
+  await writeFile(join(repo, "other.txt"), "x");
+  assert.equal(await isDirty(repo), true);
 });

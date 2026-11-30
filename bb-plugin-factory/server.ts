@@ -213,6 +213,10 @@ Only the human answers Needs human cards, marks outputs final, reloads the plugi
 Ready tickets start by themselves (at most the pool size of active workers; set it with "bb factory pool <n>"; no new starts at ${NEEDS_LIMIT} Needs human cards).
 Verify starts after Build. Non-final outputs wait in Shipping (research tickets skip it); Done comes when all are final.`;
 
+// Factory docs under bb-plugin-factory/<project>/docs are untracked by design; they do not make the tree dirty.
+export const isDirty = (cwd: string) =>
+  capture(["git", "status", "--porcelain", "--", ":/", ":(top,exclude)bb-plugin-factory/*/docs/*"], cwd).then((r) => r.exitCode === 0 && r.out.trim() !== "");
+
 export default async function plugin(bb: BbPluginApi) {
   const settings = bb.settings.define({
     leaseMinutes: { type: "number", label: "Lease minutes (quiet this long: nudge; twice this: requeue)", default: 20 },
@@ -421,7 +425,7 @@ export default async function plugin(bb: BbPluginApi) {
     const out = call.aggregatedOutput ?? "";
     const station = t.claim.station;
     const sha = await capture(["git", "rev-parse", "HEAD"], call.cwd || t.repo).then((r) => (r.exitCode === 0 ? r.out.trim() : null));
-    const dirty = await capture(["git", "status", "--porcelain"], call.cwd || t.repo).then((r) => r.exitCode === 0 && r.out.trim() !== "");
+    const dirty = await isDirty(call.cwd || t.repo);
     const { storageRootPath } = await bb.sdk.threads.storageLocation({ threadId });
     const dir = join(storageRootPath, "factory");
     await mkdir(dir, { recursive: true });
