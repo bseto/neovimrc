@@ -3,7 +3,8 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import type { CSSProperties, FormEvent, PointerEvent as ReactPointerEvent, ReactNode } from "react";
 import { definePluginApp, Markdown, ThreadChat, useBbNavigate, useRealtime, useRpc } from "@get-bb/plugin-sdk/app";
 import type { FactoryState, Output, rpcContract, Ticket } from "./server";
-import type { ChangeBy, ChangeField, Proposal } from "./lib/factory";
+import type { ChangeBy, ChangeField, Draft, Proposal } from "./lib/factory";
+import { draftGraph, joinPlan, splitPlan } from "./lib/drafts";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Icon } from "@/components/ui/icon";
@@ -979,7 +980,7 @@ function AgentPanel({ t, s, plan, act, rpc, report, refetch }: { t: Ticket; s: F
   );
 }
 
-function TicketWindow({ s, id, act, rpc, report, refetch, compact, open, close }: { s: FactoryState; id: string; act: Actions; rpc: Rpc; report: (e: unknown) => void; refetch: () => void; compact: boolean; open: (id: string) => void; close: () => void }) {
+function TicketWindow({ s, id, act, rpc, report, refetch, compact, open, items, close }: { s: FactoryState; id: string; act: Actions; rpc: Rpc; report: (e: unknown) => void; refetch: () => void; compact: boolean; open: (id: string) => void; items: (id: string) => void; close: () => void }) {
   const t = s.tickets.find((x) => x.id === id);
   const closeRef = useRef<HTMLButtonElement>(null);
   const [editing, setEditing] = useState(false);
@@ -1016,6 +1017,7 @@ function TicketWindow({ s, id, act, rpc, report, refetch, compact, open, close }
                 <span className="px-1.5 py-0.5">{repoTagOf(t)}</span>
                 {t.projectTag ? <span className="border-l border-input bg-muted px-1.5 py-0.5">{t.projectTag}</span> : null}
               </span>
+              {t.state === "Plan" && (t.drafts?.length || t.items?.length) ? <button type="button" className="border px-1.5 py-0.5 font-semibold hover:bg-state-hover" style={{ borderColor: "var(--fx-plan)", color: "var(--fx-plan)" }} onClick={() => items(t.id)}>Items · {t.drafts?.length ?? 0} draft{t.drafts?.length === 1 ? "" : "s"}</button> : null}
               {plan ? <span className="text-muted-foreground">Planned in <button type="button" className="hover:underline" style={{ color: "var(--fx-plan)" }} onClick={() => open(plan.id)}>{plan.id} · {plan.title}</button></span> : null}
             </div>
             <h2 className="text-2xl font-bold leading-tight md:text-3xl" style={{ fontFamily: "var(--fx-head)", color: "var(--cos-ac)" }}>{t.title}</h2>
@@ -1102,6 +1104,187 @@ function TicketWindow({ s, id, act, rpc, report, refetch, compact, open, close }
   );
 }
 
+const DRAFT_KINDS: Draft["kind"][] = ["code", "research", "review", "plan", "doc"];
+type DraftForm = { title: string; kind: Draft["kind"]; repo: string; project: string; plan: string; checks: string; deps: string };
+const formOf = (d: Draft): DraftForm => { const p = splitPlan(d.body); return { title: d.title, kind: d.kind, repo: d.repo, project: d.project ?? "", plan: p.plan, checks: p.checks.join("\n"), deps: (d.dependsOn ?? []).join(", ") }; };
+const depsOf = (s: string) => [...new Set(s.split(",").map((x) => x.trim()).filter(Boolean).map((x) => (/^f-\d+$/i.test(x) ? x.toUpperCase() : x)))];
+
+/** Drafts in topological order with arrows from each dependency to its dependent. A cycle is red. */
+function MiniGraph({ drafts }: { drafts: { key: string; title: string; dependsOn?: string[] }[] }) {
+  const { nodes, edges, cycle } = draftGraph(drafts);
+  const W = 128, H = 30, GX = 44, GY = 10;
+  const at = new Map(nodes.map((n) => [n.key, { x: n.level * (W + GX), y: n.row * (H + GY) }]));
+  const width = (Math.max(0, ...nodes.map((n) => n.level)) + 1) * (W + GX) - GX;
+  const height = (Math.max(0, ...nodes.map((n) => n.row)) + 1) * (H + GY) - GY;
+  const bad = "var(--cos-c-bad)";
+  return (
+    <div className="overflow-x-auto border border-border bg-background/40 p-3">
+      <svg role="img" aria-label={`Dependency graph of ${nodes.length} drafts`} width={width + 8} height={height + 4 + (cycle ? H : 0)} className="block text-[11px]">
+        <defs>
+          {[["ok", "var(--fx-plan)"], ["bad", bad]].map(([id, c]) => (
+            <marker key={id} id={`fx-arrow-${id}`} viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L8,4 L0,8 z" fill={c} /></marker>
+          ))}
+        </defs>
+        {edges.map((e) => {
+          const a = at.get(e.to)!, b = at.get(e.from)!; // dependency -> dependent
+          const x1 = a.x + W, y1 = a.y + H / 2, x2 = b.x, y2 = b.y + H / 2;
+          const back = x2 <= x1; // only in a cycle: route the curve below the boxes (the svg gets H extra height)
+          const d = back ? `M${x1},${y1} C${x1 + 30},${y1 + H} ${x2 - 30},${y2 + H} ${x2},${y2}` : `M${x1},${y1} C${(x1 + x2) / 2},${y1} ${(x1 + x2) / 2},${y2} ${x2},${y2}`;
+          return <path key={`${e.from}<${e.to}`} d={d} fill="none" stroke={e.bad ? bad : "var(--fx-plan)"} strokeWidth={e.bad ? 2 : 1.25} markerEnd={`url(#fx-arrow-${e.bad ? "bad" : "ok"})`} />;
+        })}
+        {nodes.map((n) => {
+          const p = at.get(n.key)!;
+          const title = drafts.find((d) => d.key === n.key)?.title ?? "";
+          return (
+            <g key={n.key} transform={`translate(${p.x},${p.y})`}>
+              <title>{`${n.key}: ${title}`}</title>
+              <rect width={W} height={H} fill="var(--card)" stroke={n.bad ? bad : "var(--border)"} strokeWidth={n.bad ? 2 : 1} />
+              <text x={8} y={H / 2 + 4} fill={n.bad ? bad : "currentColor"} className="fx-mono">{n.key.length > 16 ? `${n.key.slice(0, 15)}…` : n.key}</text>
+            </g>
+          );
+        })}
+      </svg>
+    </div>
+  );
+}
+
+/** One editable draft. Save sends only the changed fields; the server checks the whole set again and refuses a bad edit. */
+function DraftCard({ d, form, setForm, rpc, planId, refetch }: { d: Draft; form: DraftForm; setForm: (f: DraftForm | null) => void; rpc: Rpc; planId: string; refetch: () => void }) {
+  const [saving, setSaving] = useState(false);
+  const [err, setErr] = useState<string | null>(null);
+  const orig = formOf(d);
+  const dirty = (Object.keys(orig) as (keyof DraftForm)[]).some((k) => form[k] !== orig[k]);
+  const field = (k: Exclude<keyof DraftForm, "kind">) => ({ id: `dr-${d.key}-${k}`, value: form[k], onChange: (e: { target: { value: string } }) => setForm({ ...form, [k]: e.target.value }) });
+  const box = "w-full border border-input bg-background/40 px-2.5 py-2 text-[12px] leading-relaxed focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring";
+  const label = "text-[11px] text-muted-foreground";
+  const save = (e: FormEvent) => {
+    e.preventDefault();
+    const body = form.plan !== orig.plan || form.checks !== orig.checks ? joinPlan(form.plan, form.checks.split("\n")) : undefined;
+    setSaving(true);
+    setErr(null);
+    rpc.call("edit_draft", { id: planId, key: d.key, title: form.title, kind: form.kind, repo: form.repo, project: form.project, dependsOn: depsOf(form.deps), body })
+      .then(() => { setForm(null); refetch(); }, (x) => setErr(x instanceof Error ? x.message : String(x))).finally(() => setSaving(false));
+  };
+  return (
+    <form id={`draft-${d.key}`} aria-label={`Draft ${d.key}`} onSubmit={save} className="flex flex-col gap-2 border bg-background/30 p-3" style={{ borderColor: dirty ? "var(--fx-needs)" : "var(--border)" }}>
+      <div className="flex items-center gap-2">
+        <span className="fx-mono text-[11px]" style={{ color: "var(--fx-plan)" }}>{d.key}</span>
+        {dirty ? <span className="text-[11px]" style={{ color: "var(--fx-needs)" }}>Not saved</span> : null}
+      </div>
+      <label htmlFor={`dr-${d.key}-title`} className={label}>Title</label>
+      <input required className={box} {...field("title")} />
+      <div className="grid grid-cols-1 gap-2 sm:grid-cols-[120px_minmax(0,1fr)_minmax(0,140px)]">
+        <span className="flex flex-col gap-1">
+          <label htmlFor={`dr-${d.key}-kind`} className={label}>Kind</label>
+          <select id={`dr-${d.key}-kind`} className={WIN_SELECT} value={form.kind} onChange={(e) => setForm({ ...form, kind: e.target.value as Draft["kind"] })}>
+            {DRAFT_KINDS.map((k) => <option key={k} value={k}>{k}</option>)}
+          </select>
+        </span>
+        <span className="flex flex-col gap-1"><label htmlFor={`dr-${d.key}-repo`} className={label}>Repo</label><input required className={box} {...field("repo")} /></span>
+        <span className="flex flex-col gap-1"><label htmlFor={`dr-${d.key}-project`} className={label}>Project</label><input className={box} placeholder="none" {...field("project")} /></span>
+      </div>
+      <label htmlFor={`dr-${d.key}-plan`} className={label}>Plan text · Goal, Steps, Files, Out of scope</label>
+      <textarea rows={6} className={cn(box, "fx-mono")} {...field("plan")} />
+      <label htmlFor={`dr-${d.key}-checks`} className={label}>Acceptance checks · one per line · Verify runs these</label>
+      <textarea rows={3} className={box} {...field("checks")} />
+      <label htmlFor={`dr-${d.key}-deps`} className={label}>Depends on · draft keys or F-ids, comma separated</label>
+      <input className={box} placeholder="none" {...field("deps")} />
+      {err ? <p role="alert" className="text-[12px]" style={{ color: "var(--cos-c-bad)" }}>{err}</p> : null}
+      {dirty ? (
+        <div className="flex items-center justify-end gap-2">
+          <button type="button" className="px-3 py-1 text-[12px] font-bold text-muted-foreground hover:text-foreground" onClick={() => { setForm(null); setErr(null); }}>Discard</button>
+          <Button type="submit" size="sm" variant="outline" className="rounded-none font-bold" disabled={saving}>Save draft</Button>
+        </div>
+      ) : null}
+    </form>
+  );
+}
+
+/** Plan F-n > Items: editable drafts, a mini graph, the docked planner chat and Mark all ready (board RPC mark_ready). */
+function ItemsPage({ s, id, act, rpc, report, refetch, compact, open, close }: { s: FactoryState; id: string; act: Actions; rpc: Rpc; report: (e: unknown) => void; refetch: () => void; compact: boolean; open: (id: string) => void; close: () => void }) {
+  const plan = s.tickets.find((x) => x.id === id);
+  const [edits, setEdits] = useState<Record<string, DraftForm>>({});
+  const [busy, setBusy] = useState(false);
+  const [msg, setMsg] = useState<{ ok: boolean; text: string } | null>(null);
+  const closeRef = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    closeRef.current?.focus();
+    const esc = (e: KeyboardEvent) => { if (e.key === "Escape") close(); };
+    window.addEventListener("keydown", esc);
+    return () => window.removeEventListener("keydown", esc);
+  }, [close, id]);
+  if (plan === undefined) return null;
+  const drafts = plan.drafts ?? [];
+  // The graph shows unsaved dependency edits too, so a cycle shows before the save.
+  const shown = drafts.map((d) => ({ key: d.key, title: edits[d.key]?.title ?? d.title, dependsOn: edits[d.key] ? depsOf(edits[d.key].deps) : d.dependsOn }));
+  const { cycle } = draftGraph(shown);
+  const unsaved = drafts.filter((d) => edits[d.key]).length;
+  const blocker = plan.state !== "Plan" ? `${plan.id} is ${plan.state}, not Plan.` : drafts.length === 0 ? "No drafts. Ask the planner to draft items." : cycle ? `Dependency cycle ${cycle.join(" -> ")}. Fix it first.` : unsaved ? `Save or discard ${unsaved} edited draft${unsaved === 1 ? "" : "s"} first.` : null;
+  const markReady = () => {
+    setBusy(true);
+    setMsg(null);
+    rpc.call("mark_ready", { id: plan.id }).then((r) => { setMsg({ ok: true, text: `Ready now: ${r.ids.join(", ")}.` }); refetch(); }, (x) => setMsg({ ok: false, text: x instanceof Error ? x.message : String(x) })).finally(() => setBusy(false));
+  };
+  const made = (plan.items ?? []).map((x) => s.tickets.find((t) => t.id === x)).filter((t): t is Ticket => t !== undefined);
+  const sec = "fx-label text-[12px] text-foreground";
+  return (
+    <>
+      <div className="fixed inset-0 z-40 bg-black/60" onClick={close} />
+      <div role="dialog" aria-modal="true" aria-label={`${plan.id} items`} style={colAccent("Plan")}
+        className={cn("cos-board fixed z-50 flex flex-col border border-border bg-card text-sm shadow-2xl", compact ? "inset-x-0 bottom-0 top-12" : "left-1/2 top-1/2 h-[min(860px,calc(100vh-48px))] w-[min(1280px,calc(100vw-48px))] -translate-x-1/2 -translate-y-1/2")}>
+        {compact ? null : <Corners />}
+        <header className="flex shrink-0 items-start gap-3 border-b border-border px-4 pb-3 pt-4 md:px-5">
+          <div className="flex min-w-0 flex-1 flex-col gap-1">
+            <nav aria-label="Breadcrumb" className="flex min-w-0 items-center gap-1.5 text-[11px] text-muted-foreground">
+              <span>Plan</span><span aria-hidden>›</span>
+              <button type="button" className="fx-mono hover:underline" style={{ color: "var(--fx-plan)" }} onClick={() => open(plan.id)}>{plan.id}</button>
+              <span aria-hidden>›</span><span aria-current="page">Items</span>
+            </nav>
+            <h2 className="truncate text-2xl font-bold leading-tight" style={{ fontFamily: "var(--fx-head)", color: "var(--cos-ac)" }}>{plan.title}</h2>
+          </div>
+          <button ref={closeRef} type="button" aria-label="Close" className="p-1 text-muted-foreground hover:text-foreground" onClick={close}><Icon name="X" className="size-5" /></button>
+        </header>
+        <div className="flex min-h-0 flex-1 flex-col overflow-y-auto md:grid md:grid-cols-[minmax(0,1.4fr)_minmax(0,1fr)] md:overflow-hidden">
+          <div className="flex min-w-0 flex-col gap-5 px-4 py-5 md:overflow-y-auto md:border-r md:border-border md:px-5">
+            {drafts.length ? (
+              <section className="flex flex-col gap-2">
+                <h3 className={sec}>Order <span className="ml-1 normal-case tracking-normal text-muted-foreground">{drafts.length} draft{drafts.length === 1 ? "" : "s"} · dependencies first</span></h3>
+                <MiniGraph drafts={shown} />
+              </section>
+            ) : null}
+            <section className="flex flex-col gap-3">
+              <h3 className={sec}>Drafts</h3>
+              {drafts.length ? drafts.map((d) => (
+                <DraftCard key={d.key} d={d} form={edits[d.key] ?? formOf(d)} planId={plan.id} rpc={rpc} refetch={refetch}
+                  setForm={(f) => setEdits((e) => { const n = { ...e }; if (f) n[d.key] = f; else delete n[d.key]; return n; })} />
+              )) : <p className="text-[12px] text-muted-foreground">No drafts now. Use Draft items in the chat, or ask the planner for changes.</p>}
+            </section>
+            {made.length ? (
+              <section className="flex flex-col gap-1">
+                <h3 className={sec}>Already made</h3>
+                {made.map((x) => (
+                  <button key={x.id} type="button" onClick={() => open(x.id)} className="flex min-w-0 items-center gap-3 border-b border-border px-2 py-2 text-left text-[13px] hover:bg-state-hover">
+                    <span className="fx-mono w-12 shrink-0 text-[11px] text-muted-foreground">{x.id}</span>
+                    <span className="min-w-0 flex-1 truncate">{x.title}</span>
+                    <span className="shrink-0 text-[11px]" style={{ color: `var(--fx-${COL_VAR[x.state === "Dropped" ? "Done" : x.state] ?? "ready"})` }}>{x.state}</span>
+                  </button>
+                ))}
+              </section>
+            ) : null}
+          </div>
+          <AgentPanel key={plan.id} t={plan} s={s} plan={undefined} act={act} rpc={rpc} report={report} refetch={refetch} />
+        </div>
+        <footer className="flex shrink-0 flex-wrap items-center gap-2 border-t border-border px-4 py-3 md:px-5">
+          <span role="status" className="min-w-0 flex-1 text-[12px]" style={{ color: msg ? (msg.ok ? "var(--fx-done)" : "var(--cos-c-bad)") : blocker ? (cycle ? "var(--cos-c-bad)" : "var(--muted-foreground)") : "var(--muted-foreground)" }}>
+            {msg?.text ?? blocker ?? "All drafts become Ready tickets at once, or none do."}
+          </span>
+          <Button size="sm" className="rounded-none font-bold" disabled={busy || blocker !== null} onClick={markReady}>Mark all ready</Button>
+        </footer>
+      </div>
+    </>
+  );
+}
+
 type Actions = { archive: (id: string, archived: boolean) => void; edit: (id: string, f: Fields) => Promise<unknown>; dispatch: (id: string) => void; decide: (id: string, i: number) => void; mark: (id: string, i: number) => void; view: (id: string, i: number) => void };
 
 function FactoryPage() {
@@ -1115,6 +1298,7 @@ function FactoryPage() {
   const [models, setModels] = useState<Target | null>(null);
   const [view, setView] = useState<{ id: string; index: number } | null>(null);
   const [ticketId, setTicketId] = useState<string | null>(null);
+  const [itemsId, setItemsId] = useState<string | null>(null);
   const [busy, setBusy] = useState<"handoff" | "reload" | null>(null);
   const run = (k: "handoff" | "reload") => {
     setBusy(k);
@@ -1178,7 +1362,8 @@ function FactoryPage() {
         {data !== null && data.tickets.length > 0 ? <ReposStrip s={data} open={setModels} /> : null}
       </div>
       {models !== null && data !== null ? <SettingsDrawer s={data} target={models} rpc={rpc} report={report} refetch={refetch} close={() => setModels(null)} /> : null}
-      {ticketId !== null && data !== null ? <TicketWindow s={data} id={ticketId} act={act} rpc={rpc} report={report} refetch={refetch} compact={compact} open={setTicketId} close={() => setTicketId(null)} /> : null}
+      {ticketId !== null && data !== null ? <TicketWindow s={data} id={ticketId} act={act} rpc={rpc} report={report} refetch={refetch} compact={compact} open={setTicketId} items={(id) => { setTicketId(null); setItemsId(id); }} close={() => setTicketId(null)} /> : null}
+      {itemsId !== null && data !== null ? <ItemsPage s={data} id={itemsId} act={act} rpc={rpc} report={report} refetch={refetch} compact={compact} open={(id) => { setItemsId(null); setTicketId(id); }} close={() => setItemsId(null)} /> : null}
       {view === null ? null : <OutputViewer key={`${view.id}/${view.index}`} {...view} close={() => setView(null)} />}
       {chatId === null ? null : <ForemanChat threadId={chatId} compact={compact} close={() => setChatId(null)} />}
     </div>

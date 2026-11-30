@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "type": "module",
   "scripts": {
-    "test": "node --test lib/factory.test.ts lib/deps.test.ts lib/models.test.ts lib/shipping.test.ts lib/chatbox.test.ts server.test.ts"
+    "test": "node --test lib/factory.test.ts lib/deps.test.ts lib/models.test.ts lib/shipping.test.ts lib/chatbox.test.ts lib/drafts.test.ts server.test.ts"
   },
   "engines": {
     "bb": ">=0.50",
