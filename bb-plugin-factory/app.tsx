@@ -401,30 +401,34 @@ function SettingsDrawer({ s, target, rpc, report, refetch, close }: { s: Factory
   );
 }
 
-/** Footer: one button per repo tag and project tag, with ticket counts. A dot means custom defaults. */
+/** Footer: one chip group per repo tag with its project tags and ticket counts. A square marks custom defaults. */
 function ReposStrip({ s, open }: { s: FactoryState; open: (t: Target) => void }) {
   const live = s.tickets.filter((t) => t.state !== "Archived" && t.state !== "Dropped");
   const repos = [...new Set(live.map(repoTagOf))].sort();
-  const dot = <span title="Has custom defaults" className="inline-block size-1.5 bg-primary" />;
+  const mark = <i title="Has custom defaults" className="inline-block size-1.5 shrink-0" style={{ background: "var(--fx-build)" }} />;
+  const chip = "flex items-center gap-1.5 whitespace-nowrap px-2.5 py-1.5 hover:bg-[#2b2d42]";
   return (
-    <footer className="mt-2 flex shrink-0 flex-wrap items-center gap-2 border-t border-border pt-3 text-xs">
-      <span className="cos-sec">Repos &amp; projects</span>
-      <Button size="sm" variant="outline" onClick={() => open({ kind: "column", stages: [...STAGES], title: "All columns" })}>Column defaults</Button>
-      {repos.map((r) => {
-        const projects = [...new Set(live.filter((t) => repoTagOf(t) === r && t.projectTag).map((t) => t.projectTag!))].sort();
-        return (
-          <span key={r} className="inline-flex items-stretch overflow-hidden rounded-md border border-border">
-            <button type="button" className="flex items-center gap-1.5 bg-secondary px-2 py-1 hover:bg-state-hover" onClick={() => open({ kind: "repo", key: r })}>
-              <Icon name="Folder" className="size-3" />{r}<span className="text-muted-foreground">{live.filter((t) => repoTagOf(t) === r).length}</span>{s.models.repos[r] ? dot : null}
-            </button>
-            {projects.map((p) => (
-              <button key={p} type="button" className="flex items-center gap-1.5 border-l border-border bg-muted px-2 py-1 hover:bg-state-hover" onClick={() => open({ kind: "project", key: projectKey(r, p) })}>
-                {p}<span className="text-muted-foreground">{live.filter((t) => repoTagOf(t) === r && t.projectTag === p).length}</span>{s.models.projects[projectKey(r, p)] ? dot : null}
+    <footer className="-mx-3 mt-2 flex shrink-0 items-center gap-3 border-t border-border bg-[#1a1c2b] px-3 py-2 md:-mx-5 md:px-5">
+      <span className="fx-label shrink-0 text-muted-foreground">Repos &amp; projects</span>
+      <button type="button" className="fx-mono shrink-0 border border-[#4a4d66] bg-[#2b2d42] px-2.5 py-1.5 text-[11px] font-bold" onClick={() => open({ kind: "column", stages: [...STAGES], title: "All columns" })}>Column defaults</button>
+      <div className="flex min-w-0 flex-1 items-center gap-2 overflow-x-auto">
+        {repos.map((r) => {
+          const projects = [...new Set(live.filter((t) => repoTagOf(t) === r && t.projectTag).map((t) => t.projectTag!))].sort();
+          return (
+            <span key={r} className="inline-flex shrink-0 items-stretch border border-[#4a4d66] text-xs">
+              <button type="button" className={chip} onClick={() => open({ kind: "repo", key: r })}>
+                <Icon name="Folder" className="size-3" />{r}<span className="text-muted-foreground">{live.filter((t) => repoTagOf(t) === r).length}</span>{s.models.repos[r] ? mark : null}
               </button>
-            ))}
-          </span>
-        );
-      })}
+              {projects.map((p) => (
+                <button key={p} type="button" className={cn(chip, "border-l border-[#4a4d66]")} onClick={() => open({ kind: "project", key: projectKey(r, p) })}>
+                  {p}<span className="text-muted-foreground">{live.filter((t) => repoTagOf(t) === r && t.projectTag === p).length}</span>{s.models.projects[projectKey(r, p)] ? mark : null}
+                </button>
+              ))}
+            </span>
+          );
+        })}
+      </div>
+      <span className="hidden shrink-0 text-[11px] text-muted-foreground md:block">Found in {live.length} tickets · {mark} custom defaults</span>
     </footer>
   );
 }
