@@ -318,6 +318,9 @@ export function setArchived(t: Ticket, archived: boolean, now: number): State {
   return to;
 }
 
+/** Worker threads are archived once Verify passes (Shipping or Done) or the ticket drops; the builder stays through Build for rework. */
+export const archiveDue = (s: State) => s === "Shipping" || s === "Done" || s === "Dropped";
+
 /** Shipping moves to Done by itself when every output is final. */
 export function settle(t: Ticket, now: number): boolean {
   if (t.state !== "Shipping" || !t.outputs.every((o) => o.final)) return false;

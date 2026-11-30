@@ -4,7 +4,7 @@ import { mkdtemp, mkdir, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { artifactIndex, stampAt } from "./stamp.ts";
-import { addOutput, addPlanTickets, HUMAN_ONLY, MASKED, applyStall, proposePlan, startState, claim, decide, DROP, insideRoot, makeSummary, markOutput, nextDispatches, raiseNeeds, workerNeeds, reject, serialStore, setArchived, settle, stallStep, submit, waitsOn, type Board, type Ticket } from "./factory.ts";
+import { addOutput, addPlanTickets, HUMAN_ONLY, MASKED, applyStall, archiveDue, proposePlan, startState, claim, decide, DROP, insideRoot, makeSummary, markOutput, nextDispatches, raiseNeeds, workerNeeds, reject, serialStore, setArchived, settle, stallStep, submit, waitsOn, type Board, type Ticket } from "./factory.ts";
 
 const ticket = (): Ticket => ({
   id: "F-1", title: "t", body: "", jira: null, repo: "/r", projectId: "p", state: "Ready", claim: null,
@@ -367,4 +367,8 @@ test("needs from a worker: only the claim holder may raise a card", () => {
   assert.equal(t.state, "Build");
   workerNeeds(t, "b", n, 2);
   assert.equal(t.state, "Needs human");
+});
+
+test("archive points: workers archive once Verify passes or the ticket drops, never during Build or Verify", () => {
+  assert.deepEqual(["Plan", "Ready", "Build", "Verify", "Needs human", "Shipping", "Done", "Archived", "Dropped"].filter((s) => archiveDue(s as Ticket["state"])), ["Shipping", "Done", "Dropped"]);
 });

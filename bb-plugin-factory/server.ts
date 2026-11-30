@@ -8,7 +8,7 @@ import { basename, dirname, isAbsolute, join } from "node:path";
 import { defineRpcContract, type BbPluginApi, type ExperimentalPluginRpcHandlerContext } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import {
-  ACTIONS, activeCount, addBatch, DEFAULT_CHECK, isCode, MASKED, addOutput, addPlanTickets, docsProject, applyStall, claim, decide, held, heartbeat, HUMAN_ONLY, insideRoot, isFinal, makeSummary, markOutput, DEFAULT_POOL, NEEDS_LIMIT, nextDispatches, OUTPUT_KINDS, proposePlan, raiseNeeds, workerNeeds, REASONS, reject, setArchived,
+  ACTIONS, activeCount, addBatch, DEFAULT_CHECK, isCode, MASKED, addOutput, addPlanTickets, docsProject, applyStall, archiveDue, claim, decide, held, heartbeat, HUMAN_ONLY, insideRoot, isFinal, makeSummary, markOutput, DEFAULT_POOL, NEEDS_LIMIT, nextDispatches, OUTPUT_KINDS, proposePlan, raiseNeeds, workerNeeds, REASONS, reject, setArchived,
   KINDS, serialStore, settle, STATES, stallStep, startState, stationFor, submit, waitsOn,
   type Action, type BatchItem, type Board, type Evidence, type Kind, type Option, type Output, type Reason, type State, type Ticket,
 } from "./lib/factory.ts";
@@ -278,7 +278,7 @@ export default async function plugin(bb: BbPluginApi) {
     `Done: ${b.tickets.filter((t) => t.state === "Done").length} tickets. Archived: ${b.tickets.filter((t) => t.state === "Archived").length}. Dropped: ${b.tickets.filter((t) => t.state === "Dropped").length}.`,
   ].join("\n");
 
-  /** One line to the Foreman per event that matters; archive workers at Done; start what can start. */
+  /** One line to the Foreman per event that matters; archive workers once Verify passes; start what can start. */
   function onBoard(b: Board) {
     holders = new Set(b.tickets.flatMap((t) => (t.claim ? [t.claim.threadId] : [])));
     foremanBrief = briefOf(b);
@@ -288,15 +288,13 @@ export default async function plugin(bb: BbPluginApi) {
       if (was === undefined || was === t.state) continue;
       if (t.state === "Needs human") tell(`${t.id} Needs human (${t.needs?.kind}): ${t.needs?.ask}`);
       else if (t.state === "Shipping") tell(`${t.id} Shipping, waits on ${waitsOn(t)}.`);
-      else if (t.state === "Done" || t.state === "Dropped") {
-        tell(`${t.id} ${t.state}.`);
-        void archiveWorkers(t);
-      }
+      else if (t.state === "Done" || t.state === "Dropped") tell(`${t.id} ${t.state}.`);
+      if (archiveDue(t.state)) void archiveWorkers(t);
     }
     void pump();
   }
 
-  // shortcut: threads still busy at Done are archived on their next idle event; lost on a plugin restart.
+  // shortcut: threads still busy when archive is due are archived on their next idle event; lost on a plugin restart.
   const archiveLater = new Set<string>();
   async function archiveWorkers(t: Ticket, also: string | null = null) {
     const ids = new Set([also, t.builderThreadId, ...t.evidence.map((e) => e.threadId)].filter((x): x is string => !!x && !x.startsWith("pending-")));
@@ -363,6 +361,8 @@ export default async function plugin(bb: BbPluginApi) {
       return { t: structuredClone(t), station, reuse };
     });
     if (reuse !== null) {
+      archiveLater.delete(reuse);
+      await bb.sdk.threads.unarchive({ threadId: reuse }).catch(() => {}); // archived after an earlier Verify pass
       await say(reuse, `Rework for ${t.id}. You hold the build claim again.\n\n${detail(t)}`);
       return reuse;
     }
