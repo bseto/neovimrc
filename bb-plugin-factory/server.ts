@@ -8,7 +8,7 @@ import { basename, dirname, isAbsolute, join } from "node:path";
 import { defineRpcContract, type BbPluginApi, type ExperimentalPluginRpcHandlerContext } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import {
-  ACTIONS, activeCount, addBatch, DEFAULT_CHECK, isCode, MASKED, addOutput, addPlanTickets, docsProject, applyStall, claim, decide, held, heartbeat, HUMAN_ONLY, insideRoot, isFinal, makeSummary, markOutput, DEFAULT_POOL, NEEDS_LIMIT, nextDispatches, OUTPUT_KINDS, proposePlan, raiseNeeds, REASONS, reject, setArchived,
+  ACTIONS, activeCount, addBatch, DEFAULT_CHECK, isCode, MASKED, addOutput, addPlanTickets, docsProject, applyStall, claim, decide, held, heartbeat, HUMAN_ONLY, insideRoot, isFinal, makeSummary, markOutput, DEFAULT_POOL, NEEDS_LIMIT, nextDispatches, OUTPUT_KINDS, proposePlan, raiseNeeds, workerNeeds, REASONS, reject, setArchived,
   KINDS, serialStore, settle, STATES, stallStep, startState, stationFor, submit, waitsOn,
   type Action, type BatchItem, type Board, type Evidence, type Kind, type Option, type Output, type Reason, type State, type Ticket,
 } from "./lib/factory.ts";
@@ -896,7 +896,7 @@ export default async function plugin(bb: BbPluginApi) {
             });
             const steps = f.all("step");
             const t = await store.ticket(id, (t) => {
-              raiseNeeds(t, { kind: f.one("kind") as Reason, ask: f.one("question"), why: f.one("why"), where: f.one("where"), options, ...(steps.length ? { steps } : {}) }, now);
+              workerNeeds(t, ctx.threadId, { kind: f.one("kind") as Reason, ask: f.one("question"), why: f.one("why"), where: f.one("where"), options, ...(steps.length ? { steps } : {}) }, now);
               t.summary = summary;
               return structuredClone(t);
             });

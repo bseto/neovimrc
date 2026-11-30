@@ -201,6 +201,12 @@ export const DROP: Option = { label: "Drop the ticket", to: "Dropped", effect: "
 const DROP_LABEL = /\b(drop|abandon)/i;
 
 /** Options may return to the paused state, or send the ticket to Ready or Verify; never straight to Done. The plugin adds Drop. */
+// A worker raises a card only while it holds the claim; the system callers use raiseNeeds directly.
+export function workerNeeds(t: Ticket, threadId: string | undefined, n: Omit<NeedsHuman, "from" | "at">, now: number): void {
+  holder(t, threadId);
+  raiseNeeds(t, n, now);
+}
+
 export function raiseNeeds(t: Ticket, n: Omit<NeedsHuman, "from" | "at">, now: number): void {
   if (t.state === "Done" || t.state === "Dropped" || t.state === "Needs human") throw new Error(`${t.id} is ${t.state}.`);
   if (!REASONS.includes(n.kind)) throw new Error(`Reason kind must be one of ${REASONS.join(", ")}.`);

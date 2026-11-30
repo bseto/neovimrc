@@ -4,7 +4,7 @@ import { mkdtemp, mkdir, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { artifactIndex, stampAt } from "./stamp.ts";
-import { addOutput, addPlanTickets, HUMAN_ONLY, MASKED, applyStall, proposePlan, startState, claim, decide, DROP, insideRoot, makeSummary, markOutput, nextDispatches, raiseNeeds, reject, serialStore, setArchived, settle, stallStep, submit, waitsOn, type Board, type Ticket } from "./factory.ts";
+import { addOutput, addPlanTickets, HUMAN_ONLY, MASKED, applyStall, proposePlan, startState, claim, decide, DROP, insideRoot, makeSummary, markOutput, nextDispatches, raiseNeeds, workerNeeds, reject, serialStore, setArchived, settle, stallStep, submit, waitsOn, type Board, type Ticket } from "./factory.ts";
 
 const ticket = (): Ticket => ({
   id: "F-1", title: "t", body: "", jira: null, repo: "/r", projectId: "p", state: "Ready", claim: null,
@@ -356,4 +356,15 @@ test("plan tickets start in Plan; a stalled plan card can retry at Plan", () => 
   const o = { label: "Retry plan now", to: "Plan" as const, effect: "e", action: "retry-station" as const };
   raiseNeeds(t, { kind: "stuck", ask: "Retry?", why: "w.", where: "x", options: [o] }, 1);
   assert.equal(t.needs?.options[0].to, "Plan");
+});
+
+test("needs from a worker: only the claim holder may raise a card", () => {
+  const t = ticket();
+  claim(t, "b", 0);
+  const n = { kind: "stuck" as const, ask: "Stuck?", why: "w.", where: "x", options: [{ label: "retry", to: "Ready" as const, effect: "e" }] };
+  assert.throws(() => workerNeeds(t, "other", n, 1), /only the thread that holds the claim/);
+  assert.throws(() => workerNeeds(t, undefined, n, 1), /only the thread that holds the claim/);
+  assert.equal(t.state, "Build");
+  workerNeeds(t, "b", n, 2);
+  assert.equal(t.state, "Needs human");
 });
