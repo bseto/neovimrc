@@ -191,6 +191,8 @@ const passed = (t: Ticket, c: Claim) => {
   return e?.exitCode === 0 && (!isCode(t) || e.check === true);
 };
 export const isCode = (t: { kind?: Kind }) => (t.kind ?? "code") === "code";
+/** Code and doc tickets write to the repo's working tree, so they take the repo lock. */
+export const locksRepo = (t: { kind?: Kind }) => isCode(t) || t.kind === "doc";
 
 /** The gates: Build needs this thread's passing test run; Done needs a passing run by a thread that is not the builder. */
 export function submit(t: Ticket, threadId: string | undefined, handoff: string, now: number): State {
@@ -574,14 +576,14 @@ export function nextDispatches(b: Board, pool = DEFAULT_POOL): string[] {
   const active = activeCount(b);
   const full = b.tickets.filter((t) => t.state === "Needs human").length >= NEEDS_LIMIT;
   const room = Math.max(0, pool - active);
-  // One active code ticket per repo: workers share the repo's working tree. Other kinds do not lock it.
-  const used = new Set(b.tickets.filter((t) => isCode(t) && (t.state === "Build" || t.state === "Verify" || (t.state === "Needs human" && t.claim !== null))).map((t) => t.repo));
+  // One active code or doc ticket per repo: workers share the repo's working tree. Research, review and plan do not lock it.
+  const used = new Set(b.tickets.filter((t) => locksRepo(t) && (t.state === "Build" || t.state === "Verify" || (t.state === "Needs human" && t.claim !== null))).map((t) => t.repo));
   const go = (t: Ticket) => !held(t) && blockedBy(t, b.tickets).length === 0;
   const mid = free.filter((t) => t.state === "Verify" && go(t)).slice(0, room); // Plan tickets get a planner instead (plannersDue)
   const ready = free
     .filter((t) => t.state === "Ready" && go(t))
     .sort((x, y) => Number(y.rework) - Number(x.rework)) // stable: equal tickets keep board order, which "bb factory priority" sets
-    .filter((t) => !isCode(t) || (!used.has(t.repo) && used.add(t.repo)))
+    .filter((t) => !locksRepo(t) || (!used.has(t.repo) && used.add(t.repo)))
     .slice(0, full ? 0 : room - mid.length);
   return [...mid, ...ready].map((t) => t.id);
 }

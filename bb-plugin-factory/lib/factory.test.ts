@@ -136,14 +136,18 @@ test("report and doc outputs need the per-project docs path", () => {
   assert.equal(addOutput(t, "b", "report", "/x/bb-plugin-factory/r/docs/F-12-pool.md", "", 2).kind, "report");
 });
 
-test("only code tickets lock the repo; research skips Shipping", () => {
+test("code and doc tickets lock the repo; research skips Shipping", () => {
   const mk = (id: string, state: Ticket["state"], kind?: Ticket["kind"]): Ticket => ({ ...ticket(), id, repo: "/same", state, kind });
-  assert.deepEqual(nextDispatches({ nextId: 9, tickets: [mk("F-1", "Build", "code"), mk("F-2", "Ready", "code"), mk("F-3", "Ready", "doc")] }), ["F-3"]);
+  assert.deepEqual(nextDispatches({ nextId: 9, tickets: [mk("F-1", "Build", "code"), mk("F-2", "Ready", "code"), mk("F-3", "Ready", "doc")] }), []);
+  assert.deepEqual(nextDispatches({ nextId: 9, tickets: [mk("F-1", "Build", "doc"), mk("F-2", "Ready", "code")] }), []);
+  assert.deepEqual(nextDispatches({ nextId: 9, tickets: [mk("F-1", "Build", "code"), mk("F-2", "Ready", "research")] }), ["F-2"]);
   assert.deepEqual(nextDispatches({ nextId: 9, tickets: [mk("F-1", "Build", "research"), mk("F-2", "Ready")] }), ["F-2"]);
-  // A claimed code ticket paused in Needs human still holds the repo and a pool slot.
-  const paused = { ...mk("F-1", "Needs human", "code"), claim: { station: "build" as const, threadId: "x", since: 0, heartbeatAt: 0, nudgedAt: null } };
+  // A claimed code or doc ticket paused in Needs human still holds the repo and a pool slot.
+  const hold = { station: "build" as const, threadId: "x", since: 0, heartbeatAt: 0, nudgedAt: null };
+  const paused = { ...mk("F-1", "Needs human", "code"), claim: hold };
   assert.deepEqual(nextDispatches({ nextId: 9, tickets: [paused, mk("F-2", "Ready", "code")] }), []);
   assert.deepEqual(nextDispatches({ nextId: 9, tickets: [paused, { ...mk("F-2", "Ready", "code"), repo: "/other" }] }, 1), []);
+  assert.deepEqual(nextDispatches({ nextId: 9, tickets: [{ ...mk("F-1", "Needs human", "doc"), claim: hold }, mk("F-2", "Ready", "code")] }), []);
   const r = verifying();
   r.kind = "research";
   addOutput(r, "v", "commit", "abc123", "", 6); // a commit is non-final, so a code ticket would ship

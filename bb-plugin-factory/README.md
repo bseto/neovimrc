@@ -24,7 +24,7 @@ own kv, skills and memory tags.
   ticket repo, under the Foreman, with parent notifications `stuck`. Rework
   goes back to the old builder thread.
 - The plugin starts work by itself: free Verify tickets always, Ready tickets
-  up to the pool size (max active workers; default 2; `bb factory pool <n>` or the board) and one active ticket per repo, none while 5 Needs human cards wait.
+  up to the pool size (max active workers; default 2; `bb factory pool <n>` or the board) and one active code or doc ticket per repo, none while 5 Needs human cards wait.
 - Lease: thread activity is the heartbeat. Quiet for one lease: the plugin
   checks the worker thread. Busy, a running tool or new events: renew
   ("still working: <reason>" in the log). Idle or errored: one nudge; still
@@ -43,7 +43,7 @@ own kv, skills and memory tags.
   passing check by a thread that is not the builder and at least one output
   (`none` needs a reason). A code ticket also needs a `commit` or `pr` output
   and a check on a clean tree (no `+dirty`).
-- A claimed code ticket in Needs human keeps its repo lock and its pool slot.
+- A claimed code or doc ticket in Needs human keeps its repo lock and its pool slot.
 - Human-only (board, not CLI): answer cards and mark outputs.
 - `archive` and `unarchive` also work from the Foreman thread and the Chief of Staff thread. Workers are refused.
 - Outputs (`bb factory output`): pr, report, doc, commit, jira, none. PR status
