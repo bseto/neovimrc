@@ -539,3 +539,26 @@ test("draft: CLI is planner only and resolves repos; edit_draft and mark_ready a
   assert.equal(after.tickets[1].title, "B");
   assert.equal(after.tickets[1].kind, "doc");
 });
+
+test("ask and answer CLI: the question reaches the planner, the answer reaches the claim holder", async () => {
+  const sent: { threadId: string; input: unknown }[] = [];
+  const { bb, harness } = createFakePluginHost({
+    pluginId: "factory",
+    sdk: { threads: { send: async (m: { threadId: string; input: unknown }) => (sent.push(m), {}), get: async () => ({ archivedAt: null, status: "idle" }) } },
+  });
+  const base = { jira: null, repo: "/r", projectId: "p", builderThreadId: null, rework: false, attempts: 0, handoff: "", summary: null, evidence: [], needs: null, outputs: [], log: [] };
+  const plan: Ticket = { ...base, id: "F-1", title: "Big", body: "", state: "Plan", claim: null, plannerThreadId: "pl", items: ["F-2"] };
+  const item: Ticket = { ...base, id: "F-2", title: "API", body: "", state: "Build", claim: { station: "build", threadId: "w", since: 0, heartbeatAt: Date.now(), nudgedAt: null } };
+  await bb.storage.kv.set("board", { nextId: 3, tickets: [plan, item] } satisfies Board);
+  await bb.storage.kv.set("foremanThreadId", "fore");
+  await plugin(bb);
+  const run = harness.behavior.runCli;
+  const to = (id: string) => sent.filter((m) => m.threadId === id).map((m) => JSON.stringify(m.input)).join("\n");
+  const a = await run(["ask", "F-2", "--question", "Which file?", "--why", "Two fit."], { threadId: "w" });
+  assert.equal(a.exitCode, 0, a.stderr);
+  assert.match(to("pl"), /Worker question on F-2: Which file\?/);
+  assert.match((await run(["answer", "F-2", "--text", "a.ts"], { threadId: "w" })).stderr ?? "", /only its planner/);
+  const r = await run(["answer", "F-2", "--text", "a.ts"], { threadId: "pl" });
+  assert.equal(r.exitCode, 0, r.stderr);
+  assert.match(to("w"), /Planner answer on F-2: a.ts/);
+});

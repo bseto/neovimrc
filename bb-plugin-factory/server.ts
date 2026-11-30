@@ -8,7 +8,7 @@ import { basename, dirname, isAbsolute, join } from "node:path";
 import { defineRpcContract, type BbPluginApi, type ExperimentalPluginRpcHandlerContext } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import {
-  ACTIONS, activeCount, addBatch, DEFAULT_CHECK, isCode, MASKED, addOutput, addPlanTickets, docsProject, applyStall, archiveDue, NUDGE_GRACE_MS, type Probe, stallAction, stallDue, claim, decide, held, heartbeat, insideRoot, isFinal, makeSummary, markOutput, MOVE_TO, moveTicket, prioritize, DEFAULT_POOL, NEEDS_LIMIT, nextDispatches, plannersDue, planOf, plannerBrief, PLAN_NOTE_LINES, isPlanner, settlePlans, OUTPUT_KINDS, proposePlan, setDrafts, editDraft, markReady, raiseNeeds, workerNeeds, REASONS, reject, setArchived,
+  ACTIONS, activeCount, addBatch, DEFAULT_CHECK, isCode, MASKED, addOutput, addPlanTickets, docsProject, applyStall, archiveDue, NUDGE_GRACE_MS, type Probe, stallAction, stallDue, claim, decide, held, heartbeat, insideRoot, isFinal, makeSummary, markOutput, MOVE_TO, moveTicket, prioritize, DEFAULT_POOL, NEEDS_LIMIT, nextDispatches, plannersDue, planOf, plannerBrief, PLAN_NOTE_LINES, isPlanner, settlePlans, OUTPUT_KINDS, proposePlan, askPlanner, answerWorker, setDrafts, editDraft, markReady, raiseNeeds, workerNeeds, REASONS, reject, setArchived,
   KINDS, serialStore, settle, STATES, startState, stationFor, submit, waitsOn,
   type Action, type BatchItem, type Board, type Evidence, type Kind, type Option, type Output, type Reason, type State, type Ticket,
 } from "./lib/factory.ts";
@@ -218,6 +218,8 @@ const usage = `Usage:
   bb factory needs <id> --kind <${REASONS.join("|")}> --question "<ends with ?>" --why "<1-2 sentences>" --where "<done and blocked>"
                     --option "<label> | <what happens next> | <Ready|Build|Verify>[ | <${ACTIONS.join("|")}>]"... [--step <how-to>]...
                     --headline "<Done|To do|Waiting on X|Failed>: <one sentence>" [--bullet <fact>]...(max 4)
+  bb factory ask <id> --question "<ends with ?>" --why "<text>"  worker: ask the ticket's planner (no planner: use needs)
+  bb factory answer <id> --text "<answer>"  planner only: answer the worker; refused on a Needs human ticket
   bb factory output <id> <${OUTPUT_KINDS.join("|")}> [<link>] [--reason <text>]  worker: record what the ticket made
   bb factory plan <JIRA-KEY> --repo <path> [--body <text>]  add a Plan ticket; its planner thread (no pool slot) splits the Jira issue into items
   bb factory draft <plan-id> --item <json>...  planner only: store drafts {key,title,kind,repo,project?,dependsOn?:[key|F-id],body} on its Plan ticket; body needs Goal, Steps, Acceptance checks
@@ -900,6 +902,8 @@ export default async function plugin(bb: BbPluginApi) {
       { name: "submit", summary: "Pass the station gate", usage: `bb factory submit <id> --note <handoff> --headline "<Done|To do|Waiting on X|Failed>: <one sentence>" [--bullet <fact>]...(max 4)` },
       { name: "reject", summary: "Verifier: send back as rework", usage: "bb factory reject <id> --note <why> [--headline <text> --bullet <fact>...]" },
       { name: "needs", summary: "Raise a Needs human card", usage: `bb factory needs <id> --kind <${REASONS.join("|")}> --ask <text> --option "<label>:<state>"... --next <text> --headline "<Done|To do|Waiting on X|Failed>: <one sentence>" [--bullet <fact>]...(max 4)` },
+      { name: "ask", summary: "Worker: ask the ticket's planner a question", usage: `bb factory ask <id> --question "<ends with ?>" --why <text>` },
+      { name: "answer", summary: "Planner only: answer the worker on an item", usage: `bb factory answer <id> --text <answer>` },
       { name: "output", summary: "Record what the ticket made", usage: `bb factory output <id> <${OUTPUT_KINDS.join("|")}> [<link>] [--reason <text>]` },
       { name: "plan", summary: "Add a Plan ticket for a Jira key", usage: "bb factory plan <JIRA-KEY> --repo <path> [--body <text>]" },
       { name: "draft", summary: "Planner only: store draft items on its Plan ticket (the board marks them ready)", usage: "bb factory draft <plan-id> --item <json>..." },
@@ -1088,6 +1092,20 @@ export default async function plugin(bb: BbPluginApi) {
               return structuredClone(t);
             });
             return ok(t, `${t.id} is now in Needs human. Stop and wait; the human's answer arrives as a message.`);
+          }
+          case "ask": {
+            const f = flags(args, ["question", "why"]);
+            if (!id) break;
+            const to = await store.write((b) => askPlanner(b, id, ctx.threadId, f.one("question"), f.one("why"), now));
+            await say(to, `[factory] Worker question on ${id.toUpperCase()}: ${f.one("question")}\nWhy: ${f.one("why")}\nAnswer with \`bb factory answer ${id.toUpperCase()} --text "<answer>"\`, or escalate with \`bb factory needs ${id.toUpperCase()} ...\` (prod, outward-facing, scope, money, security).`);
+            return ok({ to }, `Sent to the ${id.toUpperCase()} planner. End your turn; the answer arrives as a message.`);
+          }
+          case "answer": {
+            const text = flags(args, ["text"]).one("text");
+            if (!id) break;
+            const to = await store.write((b) => answerWorker(b, id, ctx.threadId, text, now));
+            await say(to, `[factory] Planner answer on ${id.toUpperCase()}: ${text}`);
+            return ok({ to }, `Answer sent to the ${id.toUpperCase()} worker and logged on the ticket.`);
           }
           case "output": {
             const f = flags(args, ["reason"]);

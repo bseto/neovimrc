@@ -4,7 +4,7 @@ import { mkdtemp, mkdir, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { artifactIndex, stampAt, toDo } from "./stamp.ts";
-import { activeCount, addBatch, addOutput, addPlanTickets, ticketKey, TICKET_MAX_BYTES, MASKED, applyStall, archiveDue, proposePlan, setDrafts, editDraft, markReady, missingHeadings, startState, claim, decide, DROP, insideRoot, makeSummary, markOutput, moveTicket, nextDispatches, plannersDue, planOf, plannerBrief, settlePlans, prioritize, raiseNeeds, workerNeeds, reject, serialStore, setArchived, settle, stallAction, stallDue, heartbeat, NUDGE_GRACE_MS, submit, waitsOn, type Board, type Ticket } from "./factory.ts";
+import { activeCount, addBatch, addOutput, addPlanTickets, ticketKey, TICKET_MAX_BYTES, MASKED, applyStall, archiveDue, proposePlan, askPlanner, answerWorker, setDrafts, editDraft, markReady, missingHeadings, startState, claim, decide, DROP, insideRoot, makeSummary, markOutput, moveTicket, nextDispatches, plannersDue, planOf, plannerBrief, settlePlans, prioritize, raiseNeeds, workerNeeds, reject, serialStore, setArchived, settle, stallAction, stallDue, heartbeat, NUDGE_GRACE_MS, submit, waitsOn, type Board, type Ticket } from "./factory.ts";
 
 const ticket = (): Ticket => ({
   id: "F-1", title: "t", body: "", jira: null, repo: "/r", projectId: "p", state: "Ready", claim: null,
@@ -655,4 +655,25 @@ test("draft: planner only; bad headings and cycles refused; edit re-checks; mark
   assert.equal(a.body, body);
   assert.deepEqual(bb.dependsOn, ["F-10", "F-2"]);
   assert.throws(() => markReady(b, plan, 4, "board"), /at least one draft/);
+});
+
+test("ask routes to the item's planner, else refuses toward needs; answer is planner only and refused on Needs human", () => {
+  const plan: Ticket = { ...ticket(), id: "F-1", state: "Plan", plannerThreadId: "pl", items: ["F-2"] };
+  const item: Ticket = { ...ticket(), id: "F-2" };
+  const lone: Ticket = { ...ticket(), id: "F-3" };
+  const b: Board = { nextId: 4, tickets: [plan, item, lone] };
+  claim(item, "w", 1);
+  claim(lone, "w3", 1);
+  assert.throws(() => askPlanner(b, "F-2", "x", "Which file?", "Two fit.", 2), /only the thread that holds the claim/);
+  assert.throws(() => askPlanner(b, "F-2", "w", "no question mark", "x", 2), /--question/);
+  assert.equal(askPlanner(b, "f-2", "w", "Which file?", "Two fit.", 2), "pl");
+  assert.match(item.log.at(-1)!.text, /asked planner: Which file\?/);
+  assert.throws(() => askPlanner(b, "F-3", "w3", "Which file?", "Two fit.", 2), /no planner.*bb factory needs F-3/);
+  assert.throws(() => answerWorker(b, "F-2", "w", "a.ts", 3), /only its planner/);
+  assert.throws(() => answerWorker(b, "F-3", "pl", "a.ts", 3), /only its planner \(none\)/);
+  assert.throws(() => answerWorker(b, "F-2", "pl", " ", 3), /--text/);
+  assert.equal(answerWorker(b, "F-2", "pl", "a.ts", 3), "w");
+  assert.match(item.log.at(-1)!.text, /planner answered: a.ts/);
+  item.state = "Needs human";
+  assert.throws(() => answerWorker(b, "F-2", "pl", "a.ts", 4), /Needs human/);
 });

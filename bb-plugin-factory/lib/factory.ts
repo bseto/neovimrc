@@ -472,6 +472,31 @@ export function planOf(b: Board, id: string): Ticket | null {
   return p && !p.items!.every(over) ? p : null;
 }
 
+/** Worker question: the claim holder asks; returns the ticket's planner thread. No planner: the worker uses needs. */
+export function askPlanner(b: Board, id: string, threadId: string | undefined, question: string, why: string, now: number): string {
+  const t = b.tickets.find((x) => x.id === id.toUpperCase());
+  if (!t) throw new Error(`No ticket ${id}.`);
+  holder(t, threadId);
+  if (!question.trim().endsWith("?") || !why.trim()) throw new Error(`Refused: ask needs --question (ends with ?) and --why.`);
+  const p = planOf(b, t.id);
+  if (!p) throw new Error(`${t.id} has no planner. Raise a card with "bb factory needs ${t.id} ..." instead.`);
+  t.log.push({ at: now, text: `asked planner: ${question.trim()}` });
+  return p.plannerThreadId!;
+}
+
+/** Planner answer: only the item's planner, never on a Needs human card; returns the claim holder to forward to. */
+export function answerWorker(b: Board, id: string, threadId: string | undefined, text: string, now: number): string {
+  const t = b.tickets.find((x) => x.id === id.toUpperCase());
+  if (!t) throw new Error(`No ticket ${id}.`);
+  const p = planOf(b, t.id);
+  if (!p || !isPlanner(p, threadId)) throw new Error(`${t.id}: only its planner (${p?.plannerThreadId ?? "none"}) can answer.`);
+  if (t.state === "Needs human") throw new Error(`Refused: ${t.id} is in Needs human. Only the human answers that card, on the board.`);
+  if (!t.claim) throw new Error(`${t.id} has no worker to answer.`);
+  if (!text.trim()) throw new Error(`Refused: answer needs --text.`);
+  t.log.push({ at: now, text: `planner answered: ${text.trim()}` });
+  return t.claim.threadId;
+}
+
 /** What a planner gets after a context clear: its note, the item states and the plan text of open items. */
 export function plannerBrief(p: Ticket, tickets: Ticket[]): string {
   const items = (p.items ?? []).map((id) => tickets.find((t) => t.id === id)).filter((t): t is Ticket => !!t);
