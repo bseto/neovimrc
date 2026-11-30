@@ -275,3 +275,47 @@ test("deps: add --depends, edit refuses a cycle, dispatch refuses a blocked tick
   const ids = JSON.parse(good.stdout!);
   assert.deepEqual((await kv.get<Board>("board"))!.tickets.slice(before).map((t) => [t.id, t.dependsOn]), [[ids.a, ["F-1"]], [ids.b, [ids.a]]]);
 });
+
+test("build submit: the plugin's own repo builds first (fail -> rework); other repos skip the build", async () => {
+  const { chmod } = await import("node:fs/promises");
+  const { dirname } = await import("node:path");
+  const dir = await realpath(await mkdtemp(join(tmpdir(), "factory-bb-")));
+  const fake = join(dir, "bb"), calls = join(dir, "calls");
+  await writeFile(fake, `#!/bin/sh\necho "$@" >> ${calls}\n[ -f ${dir}/fail ] && { echo "TS2322 boom"; exit 1; }\nexit 0\n`);
+  await chmod(fake, 0o755);
+  process.env.BB_CLI = fake;
+  const own = dirname(import.meta.dirname!);
+  const ev = { id: "e1", threadId: "w", station: "build", command: "c", exitCode: 0, sha: "s", logPath: "l", logHash: "h", tail: "", at: 1, check: true };
+  const mk = (id: string, repo: string): Ticket => ({
+    id, title: "t", body: "", jira: null, repo, projectId: "p", state: "Build",
+    claim: { station: "build", threadId: "w", since: 0, heartbeatAt: 0, nudgedAt: null },
+    builderThreadId: null, rework: false, attempts: 0, handoff: "", summary: null, evidence: [ev as never], needs: null, outputs: [], log: [], parked: true,
+  });
+  const { bb, harness } = createFakePluginHost({ pluginId: "factory", sdk: { plugins: { reload: async () => ({}) }, threads: { send: async () => ({}), get: async () => ({ archivedAt: null, status: "idle" }), archive: async () => ({}) } } });
+  await bb.storage.kv.set("board", { nextId: 4, tickets: [mk("F-1", own), mk("F-2", own), mk("F-3", "/other")] } satisfies Board);
+  await bb.storage.kv.set("foremanThreadId", "fore");
+  await plugin(bb);
+  const run = harness.behavior.runCli;
+  const sub = (id: string) => run(["submit", id, "--note", "n", "--headline", "Done: x"], { threadId: "w" });
+  const tk = async (id: string) => (await bb.storage.kv.get<Board>("board"))!.tickets.find((t) => t.id === id)!;
+  const built = async () => (await import("node:fs/promises")).readFile(calls, "utf8").catch(() => "");
+
+  assert.equal((await sub("F-3")).exitCode, 0);
+  assert.equal(await built(), "");
+  assert.equal((await tk("F-3")).state, "Verify");
+
+  await writeFile(join(dir, "fail"), "");
+  const bad = await sub("F-1");
+  assert.equal(bad.exitCode, 1);
+  assert.match(bad.stderr ?? "", /TS2322 boom/);
+  const f = await tk("F-1");
+  assert.deepEqual([f.state, f.rework, f.claim], ["Ready", true, null]);
+  assert.match(f.handoff, /TS2322 boom/);
+
+  await (await import("node:fs/promises")).rm(join(dir, "fail"));
+  assert.equal((await sub("F-2")).exitCode, 0);
+  assert.match(await built(), /plugin build/);
+  const g = await tk("F-2");
+  assert.equal(g.state, "Verify");
+  assert.ok(g.log.some((l) => l.text === "reloaded for verify"));
+});

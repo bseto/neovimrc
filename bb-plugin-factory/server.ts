@@ -853,12 +853,28 @@ export default async function plugin(bb: BbPluginApi) {
             const note = f.one("note");
             // A summary is required on submit and optional on reject; it is checked before the ticket moves.
             const summary = command === "submit" || f.one("headline") ? makeSummary(f.one("headline"), f.all("bullet"), now) : null;
+            // The plugin's own repo: build now, so the reload below happens before the verifier starts. A failed build is rework.
+            const cur = command === "submit" ? (await store.read()).tickets.find((x) => x.id === id.toUpperCase()) : undefined;
+            const own = cur?.claim?.station === "build" && cur.claim.threadId === ctx.threadId && cur.repo === dirname(SELF);
+            if (own) {
+              const r = await capture([process.env.BB_CLI || "bb", "plugin", "build", SELF], SELF);
+              if (r.exitCode !== 0) {
+                const why = `The plugin build failed before verify. Fix it and submit again.\n${r.out.slice(-1500)}`;
+                await store.ticket(id, (t) => {
+                  t.state = "Ready"; t.rework = true; t.builderThreadId = ctx.threadId ?? null; t.handoff = `Rework: ${why}`; t.claim = null;
+                  t.log.push({ at: now, text: "build failed before verify; sent back to the builder" });
+                });
+                return { exitCode: 1, stderr: `[factory] ${why}` };
+              }
+            }
             const t = await store.ticket(id, (t) => {
+              if (own) t.log.push({ at: now, text: "reloaded for verify" });
               if (command === "submit") submit(t, ctx.threadId, note, now);
               else reject(t, ctx.threadId, note, now);
               if (summary) t.summary = summary;
               return structuredClone(t);
             });
+            if (own) reloadSoon();
             return ok(t, `${t.id} -> ${t.state}${t.rework ? " (rework for the builder)" : ""}. Your claim is released; you are done with ${t.id}.`);
           }
           case "needs": {
