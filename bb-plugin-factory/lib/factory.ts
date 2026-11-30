@@ -323,6 +323,37 @@ export function setArchived(t: Ticket, archived: boolean, now: number): State {
   return to;
 }
 
+export const MOVE_TO = ["Plan", "Ready", "Dropped"] as const;
+/** Foreman, CoS or board moves a ticket. A claimed ticket can only drop; that frees the claim like the Drop card option. */
+export function moveTicket(t: Ticket, to: (typeof MOVE_TO)[number], now: number, by: string): void {
+  if (!MOVE_TO.includes(to)) throw new Error(`--to must be one of ${MOVE_TO.join(", ")}.`);
+  if (t.claim !== null && to !== "Dropped") throw new Error(`${t.id} is held by a worker (${t.claim.station}); only --to Dropped stops it.`);
+  if (t.state === to || t.state === "Archived") throw new Error(`${t.id} is ${t.state}; it cannot move to ${to}.`);
+  note(t, now, `moved ${t.state} -> ${to} by ${by}`);
+  t.state = to;
+  t.claim = null;
+  t.needs = null;
+  t.summary = null;
+  t.attempts = 0;
+  if (to !== "Dropped") t.parked = false; // a human put it there to start
+}
+
+/** Changes the start order of Ready tickets: nextDispatches takes them in board order. `before` null puts it first. */
+export function prioritize(b: Board, id: string, before: string | null, now: number, by: string): void {
+  const ready = (x: string) => {
+    const t = b.tickets.find((y) => y.id === x.toUpperCase());
+    if (t === undefined) throw new Error(`No ticket ${x}.`);
+    if (t.state !== "Ready") throw new Error(`${t.id} is ${t.state}; priority orders Ready tickets only.`);
+    return t;
+  };
+  const t = ready(id);
+  const other = before === null ? null : ready(before);
+  if (other === t) throw new Error(`${t.id} cannot go before itself.`);
+  b.tickets.splice(b.tickets.indexOf(t), 1);
+  b.tickets.splice(other === null ? 0 : b.tickets.indexOf(other), 0, t);
+  note(t, now, `priority: ${other === null ? "first" : `before ${other.id}`} by ${by}`);
+}
+
 /** Worker threads are archived once Verify passes (Shipping or Done) or the ticket drops; the builder stays through Build for rework. */
 export const archiveDue = (s: State) => s === "Shipping" || s === "Done" || s === "Dropped";
 
@@ -367,7 +398,7 @@ export function nextDispatches(b: Board, pool = DEFAULT_POOL): string[] {
   const mid = free.filter((t) => (t.state === "Verify" || t.state === "Plan") && go(t)).slice(0, room);
   const ready = free
     .filter((t) => t.state === "Ready" && go(t))
-    .sort((x, y) => Number(y.rework) - Number(x.rework))
+    .sort((x, y) => Number(y.rework) - Number(x.rework)) // stable: equal tickets keep board order, which "bb factory priority" sets
     .filter((t) => !isCode(t) || (!used.has(t.repo) && used.add(t.repo)))
     .slice(0, full ? 0 : room - mid.length);
   return [...mid, ...ready].map((t) => t.id);

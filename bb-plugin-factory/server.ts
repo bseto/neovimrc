@@ -8,7 +8,7 @@ import { basename, dirname, isAbsolute, join } from "node:path";
 import { defineRpcContract, type BbPluginApi, type ExperimentalPluginRpcHandlerContext } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import {
-  ACTIONS, activeCount, addBatch, DEFAULT_CHECK, isCode, MASKED, addOutput, addPlanTickets, docsProject, applyStall, archiveDue, NUDGE_GRACE_MS, type Probe, stallAction, stallDue, claim, decide, held, heartbeat, insideRoot, isFinal, makeSummary, markOutput, DEFAULT_POOL, NEEDS_LIMIT, nextDispatches, OUTPUT_KINDS, proposePlan, raiseNeeds, workerNeeds, REASONS, reject, setArchived,
+  ACTIONS, activeCount, addBatch, DEFAULT_CHECK, isCode, MASKED, addOutput, addPlanTickets, docsProject, applyStall, archiveDue, NUDGE_GRACE_MS, type Probe, stallAction, stallDue, claim, decide, held, heartbeat, insideRoot, isFinal, makeSummary, markOutput, MOVE_TO, moveTicket, prioritize, DEFAULT_POOL, NEEDS_LIMIT, nextDispatches, OUTPUT_KINDS, proposePlan, raiseNeeds, workerNeeds, REASONS, reject, setArchived,
   KINDS, serialStore, settle, STATES, startState, stationFor, submit, waitsOn,
   type Action, type BatchItem, type Board, type Evidence, type Kind, type Option, type Output, type Reason, type State, type Ticket,
 } from "./lib/factory.ts";
@@ -39,6 +39,9 @@ export const rpcContract = defineRpcContract({
   foreman_open: { input: z.null(), output: z.object({ threadId: z.string() }) },
   set_pool: { input: z.object({ size: z.number().int().min(1).max(50) }), output: z.object({ size: z.number() }) },
   archive: { input: z.object({ id: z.string(), archived: z.boolean() }), output: z.object({ state: z.string() }) },
+  move: { input: z.object({ id: z.string(), to: z.enum(MOVE_TO) }), output: z.object({ state: z.string() }) },
+  /** before: a Ready F-id, or null for first. */
+  priority: { input: z.object({ id: z.string(), before: z.string().nullable() }), output: z.object({ ok: z.boolean() }) },
   handoff: { input: z.null(), output: z.object({ threadId: z.string() }) },
   reload: { input: z.null(), output: z.object({ ok: z.boolean() }) },
   mark: { input: z.object({ id: z.string(), index: z.number().int().min(0) }), output: z.object({ state: z.string() }) },
@@ -205,12 +208,14 @@ const usage = `Usage:
   bb factory output <id> <${OUTPUT_KINDS.join("|")}> [<link>] [--reason <text>]  worker: record what the ticket made
   bb factory plan <JIRA-KEY> --repo <path> [--body <text>]  add a Plan ticket; a plan worker splits the Jira issue into items
   bb factory propose <id> --item <json>...  plan worker: propose items {title,kind,repo,acceptance,key?,dependsOn?:[key|F-id]}; set key/dependsOn when order matters; raises the one approval card
+  bb factory move <id> --to <Plan|Ready|Dropped>  move a ticket no worker holds; --to Dropped also stops a held one
+  bb factory priority <id> --first|--before <F-id>  change which Ready ticket starts first
   bb factory pool [<n>]                    show or set the pool size: max active workers (default ${DEFAULT_POOL})
   bb factory foreman                       show the Foreman (the plugin re-creates it when needed)
   bb factory note [--set "<text>"]         show or set the Foreman's handoff note (max ${NOTE_LINES} lines; injected in its next session)
 
 Only the human changes model and effort settings, on the Factory board.
-Only the board, the Foreman and the Chief of Staff answer Needs human cards (decide), mark outputs final (mark) and archive tickets. Workers are refused.
+Only the board, the Foreman and the Chief of Staff answer Needs human cards (decide), mark outputs final (mark), archive, move and reorder (priority) tickets. Workers are refused.
 Only the human reloads the plugin and clears the Foreman, on the Factory board.
 
 Ready tickets start by themselves (at most the pool size of active workers; set it with "bb factory pool <n>"; no new starts at ${NEEDS_LIMIT} Needs human cards).
@@ -661,6 +666,14 @@ export default async function plugin(bb: BbPluginApi) {
   };
   const archiveBy = (id: string, archived: boolean, by: Actor) =>
     store.ticket(id, (t) => { const to = setArchived(t, archived, Date.now()); t.log.push({ at: Date.now(), text: `${archived ? "archive" : "unarchive"} by ${by}` }); return to; }); // not "archived ...": archivedFrom reads that line
+  /** Dropping a claimed ticket archives its workers, as the Drop card option does. */
+  async function moveBy(id: string, to: (typeof MOVE_TO)[number], by: Actor): Promise<string> {
+    let holder: string | null = null;
+    const t = await store.ticket(id, (t) => { holder = t.claim?.threadId ?? null; moveTicket(t, to, Date.now(), by); return structuredClone(t); });
+    if (holder !== null) void archiveWorkers(t, holder);
+    return t.state;
+  }
+  const priorityBy = (id: string, before: string | null, by: Actor) => store.write((b) => prioritize(b, id, before, Date.now(), by));
   const markBy = (id: string, index: number, by: Actor) =>
     store.ticket(id, (t) => (markOutput(t, index, Date.now(), by), t.state));
   bb.rpc.register(rpcContract, {
@@ -692,6 +705,8 @@ export default async function plugin(bb: BbPluginApi) {
     set_pool: async ({ size }, ctx) => (await actor(ctx, "set the pool"), { size: await setPool(size) }),
     archive: async ({ id, archived }, ctx) => ({ state: await archiveBy(id, archived, await actor(ctx, "archive")) }),
     mark: async ({ id, index }, ctx) => ({ state: await markBy(id, index, await actor(ctx, "mark")) }),
+    move: async ({ id, to }, ctx) => ({ state: await moveBy(id, to, await actor(ctx, "move")) }),
+    priority: async ({ id, before }, ctx) => (await priorityBy(id, before, await actor(ctx, "set priority")), { ok: true }),
     edit: async ({ id, ...f }, ctx) => ({ state: (await editTicket(id, f, await actor(ctx, "edit"))).state }),
   });
 
@@ -781,6 +796,8 @@ export default async function plugin(bb: BbPluginApi) {
       { name: "mark", summary: "Foreman and Chief of Staff only: mark an output final", usage: "bb factory mark <id> <output number>" },
       { name: "archive", summary: "Foreman and Chief of Staff only: hide a Done or Dropped ticket", usage: "bb factory archive <id>" },
       { name: "unarchive", summary: "Foreman and Chief of Staff only: bring an Archived ticket back", usage: "bb factory unarchive <id>" },
+      { name: "move", summary: "Foreman and Chief of Staff only: move a ticket no worker holds (Dropped also stops a held one)", usage: "bb factory move <id> --to <Plan|Ready|Dropped>" },
+      { name: "priority", summary: "Foreman and Chief of Staff only: change the start order of Ready tickets", usage: "bb factory priority <id> --first|--before <F-id>" },
       { name: "pool", summary: "Show or set the pool size (max active workers)", usage: "bb factory pool [<n>]" },
       { name: "foreman", summary: "Show the Foreman", usage: "bb factory foreman" },
       { name: "note", summary: "Show or set the Foreman's handoff note", usage: `bb factory note [--set "<text>"]` },
@@ -968,6 +985,19 @@ export default async function plugin(bb: BbPluginApi) {
             if (!id) break;
             const to = await archiveBy(id, command === "archive", await actor(ctx, command));
             return ok({ state: to }, `${id.toUpperCase()} -> ${to}`);
+          }
+          case "move": {
+            const to = flags(args, ["to"]).one("to") as (typeof MOVE_TO)[number];
+            if (!id || !MOVE_TO.includes(to)) break;
+            const state = await moveBy(id, to, await actor(ctx, "move"));
+            return ok({ state }, `${id.toUpperCase()} -> ${state}`);
+          }
+          case "priority": {
+            const f = flags(args, ["before"]);
+            const first = f.rest.length === 1 && f.rest[0] === "--first";
+            if (!id || first === !!f.one("before") || (!first && f.rest.length)) break;
+            await priorityBy(id, first ? null : f.one("before"), await actor(ctx, "set priority"));
+            return ok({ ok: true }, `${id.toUpperCase()} now starts ${first ? "first" : `before ${f.one("before").toUpperCase()}`} among Ready tickets.`);
           }
           case "pool": {
             if (id) { await actor(ctx, "set the pool"); await setPool(Number(id)); }

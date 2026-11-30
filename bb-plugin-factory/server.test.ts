@@ -17,12 +17,12 @@ async function readBoard(kv: { get<T>(k: string): Promise<T | undefined> }): Pro
 
 const NEEDS = ["--kind", "decide", "--question", "A or B?", "--why", "Both work.", "--where", "Build passes; the API choice is blocked.", "--headline", "Waiting on user: A or B"];
 
-async function host() {
+async function host(archived: string[] = []) {
   // The fake Foreman answers any message by saving a handoff note.
   const send = async () => void (await bb.storage.kv.set("foremanNote", { text: "note", at: Date.now() }));
   const { bb, harness } = createFakePluginHost({
     pluginId: "factory",
-    sdk: { plugins: { callRpc: async () => ({ cosThreadId: "cos" }) }, threads: { send, get: async () => ({ archivedAt: null, status: "idle" }), archive: async () => ({}), clearContext: async () => ({}) } },
+    sdk: { plugins: { callRpc: async () => ({ cosThreadId: "cos" }) }, threads: { send, get: async () => ({ archivedAt: null, status: "idle" }), archive: async ({ threadId }: { threadId: string }) => (archived.push(threadId), {}), clearContext: async () => ({}) } },
   });
   const t: Ticket = {
     id: "F-1", title: "t", body: "", jira: null, repo: "/r", projectId: "p", state: "Build",
@@ -452,4 +452,24 @@ test("stall service: an idle worker past the nudge grace is parked and its threa
   assert.equal(after.parked, true);
   assert.deepEqual(harness.inspection.sdk.callsTo("threads.archive"), [[{ threadId: "w" }]]);
   assert.equal(harness.inspection.sdk.callsTo("threads.delete").length, 0);
+});
+
+test("move and priority: workers refused; move refuses a held ticket except to Dropped, which archives the worker", async () => {
+  const archived: string[] = [];
+  const { harness, run, board } = await host(archived);
+  for (const argv of [["move", "F-1", "--to", "Ready"], ["priority", "F-1", "--first"]]) {
+    for (const ctx of [{}, { threadId: "w" }]) assert.match((await run(argv, ctx)).stderr ?? "", /Refused: only the Factory board, the Foreman or the Chief of Staff/);
+  }
+  assert.match((await run(["move", "F-1", "--to", "Ready"], { threadId: "fore" })).stderr ?? "", /held by a worker/);
+  assert.match((await run(["move", "F-1", "--to", "Done"], { threadId: "fore" })).stderr ?? "", /Usage/);
+  const d = await run(["move", "F-1", "--to", "Dropped"], { threadId: "cos" });
+  assert.equal(d.exitCode, 0, d.stderr);
+  assert.deepEqual([(await board()).state, (await board()).claim, (await board()).log.at(-1)?.text], ["Dropped", null, "moved Needs human -> Dropped by CoS"]);
+  await new Promise((r) => setTimeout(r, 10));
+  assert.ok(archived.includes("w"), JSON.stringify(archived));
+  assert.deepEqual(await harness.behavior.callRpc("move", { id: "F-1", to: "Ready" }), { state: "Ready" });
+  assert.equal((await board()).log.at(-1)?.text, "moved Dropped -> Ready by board");
+  // Ready auto-dispatches at once, so F-1 is in Build now; the board actor passes and the Ready check refuses.
+  await assert.rejects(harness.behavior.callRpc("priority", { id: "F-1", before: null }), /Ready tickets only/);
+  assert.match((await run(["priority", "F-1", "--before", "F-9"], { threadId: "fore" })).stderr ?? "", /No ticket F-9/);
 });

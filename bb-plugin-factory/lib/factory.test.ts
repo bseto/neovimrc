@@ -4,7 +4,7 @@ import { mkdtemp, mkdir, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { artifactIndex, stampAt } from "./stamp.ts";
-import { addBatch, addOutput, addPlanTickets, ticketKey, TICKET_MAX_BYTES, MASKED, applyStall, archiveDue, proposePlan, startState, claim, decide, DROP, insideRoot, makeSummary, markOutput, nextDispatches, raiseNeeds, workerNeeds, reject, serialStore, setArchived, settle, stallAction, stallDue, heartbeat, NUDGE_GRACE_MS, submit, waitsOn, type Board, type Ticket } from "./factory.ts";
+import { addBatch, addOutput, addPlanTickets, ticketKey, TICKET_MAX_BYTES, MASKED, applyStall, archiveDue, proposePlan, startState, claim, decide, DROP, insideRoot, makeSummary, markOutput, moveTicket, nextDispatches, prioritize, raiseNeeds, workerNeeds, reject, serialStore, setArchived, settle, stallAction, stallDue, heartbeat, NUDGE_GRACE_MS, submit, waitsOn, type Board, type Ticket } from "./factory.ts";
 
 const ticket = (): Ticket => ({
   id: "F-1", title: "t", body: "", jira: null, repo: "/r", projectId: "p", state: "Ready", claim: null,
@@ -534,4 +534,26 @@ test("needs from a worker: only the claim holder may raise a card", () => {
 
 test("archive points: workers archive once Verify passes or the ticket drops, never during Build or Verify", () => {
   assert.deepEqual(["Plan", "Ready", "Build", "Verify", "Needs human", "Shipping", "Done", "Archived", "Dropped"].filter((s) => archiveDue(s as Ticket["state"])), ["Shipping", "Done", "Dropped"]);
+});
+
+test("priority changes which Ready ticket dispatches first; move rules", () => {
+  // Same repo: only one code ticket per repo starts, so order decides which.
+  const b: Board = { nextId: 4, tickets: ["F-1", "F-2", "F-3"].map((id) => ({ ...ticket(), id })) };
+  assert.deepEqual(nextDispatches(b, 1), ["F-1"]);
+  prioritize(b, "f-3", null, 1, "Foreman");
+  assert.deepEqual(nextDispatches(b, 1), ["F-3"]);
+  prioritize(b, "F-2", "F-3", 2, "CoS");
+  assert.deepEqual(nextDispatches(b, 1), ["F-2"]);
+  assert.equal(b.tickets.find((t) => t.id === "F-2")!.log.at(-1)!.text, "priority: before F-3 by CoS");
+  b.tickets[2].state = "Plan";
+  assert.throws(() => prioritize(b, b.tickets[2].id, null, 3, "CoS"), /Ready tickets only/);
+  assert.throws(() => prioritize(b, "F-2", "F-2", 3, "CoS"), /itself/);
+  const t = { ...ticket(), state: "Build" as const, claim: { station: "build" as const, threadId: "w", since: 0, heartbeatAt: 0, nudgedAt: null } };
+  assert.throws(() => moveTicket(t, "Ready", 1, "Foreman"), /held by a worker/);
+  moveTicket(t, "Dropped", 1, "Foreman");
+  assert.deepEqual([t.state, t.claim, t.log.at(-1)!.text], ["Dropped", null, "moved Build -> Dropped by Foreman"]);
+  const p = { ...ticket(), parked: true };
+  moveTicket(p, "Plan", 1, "board");
+  assert.deepEqual([p.state, p.parked], ["Plan", false]);
+  assert.throws(() => moveTicket(p, "Plan", 1, "board"), /cannot move/);
 });
