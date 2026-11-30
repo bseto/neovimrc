@@ -20,3 +20,6 @@ export function toDo(body: string): string {
   const line = /^\s*to do:\s*(.+)$/im.exec(body)?.[1] ?? body.trim();
   return (/^.*?[.!?](?=\s|$)/s.exec(line)?.[0] ?? line).replace(/\s+/g, " ").trim();
 }
+
+/** v1 is the criteria the ticket was made with; each acceptance change in its history adds one. */
+export const criteriaVersion = (t: { history?: { field: string }[] }) => 1 + (t.history ?? []).filter((h) => h.field === "acceptance").length;

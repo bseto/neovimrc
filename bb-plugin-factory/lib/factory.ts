@@ -1,7 +1,7 @@
 // Pure ticket rules: claims, gates, Needs human and the stall ladder. No bb imports, so node --test runs it.
 import { realpath } from "node:fs/promises";
 import { basename, sep } from "node:path";
-import { archivedFrom } from "./stamp.ts";
+import { archivedFrom, criteriaVersion } from "./stamp.ts";
 import { blockedBy, checkDeps, parseDeps } from "./deps.ts";
 
 // Dropped is terminal: never dispatched, not a board column. Archived is a Done or Dropped ticket hidden from the board; it can return to the state it came from.
@@ -83,7 +83,18 @@ export type Ticket = {
   needs: NeedsHuman | null;
   outputs: Output[];
   log: { at: number; text: string }[];
+  /** Changes to the fields Verify depends on, oldest first. Missing on old tickets. */
+  history?: Change[];
+  /** The criteria version the newest Verify run checks, and its verdict once it ends. */
+  verify?: { version: number; at: number; verdict?: "passed" | "rejected" };
 };
+export type ChangeBy = "human" | "planner" | "worker" | "foreman";
+export type ChangeField = "title" | "description" | "acceptance" | "dependsOn" | "models";
+export type Change = { at: number; by: ChangeBy; field: ChangeField; before: string; after: string };
+/** Adds a history entry; no entry when nothing changed. */
+export function recordChange(t: Ticket, by: ChangeBy, field: ChangeField, before: string, after: string, now: number): void {
+  if (before !== after) (t.history ??= []).push({ at: now, by, field, before, after });
+}
 /** `key` names the item for other items' dependsOn; dependsOn holds keys of this plan or existing F-ids. */
 export type PlanItem = { title: string; kind: Kind; repo: string; acceptance: string; key?: string; dependsOn?: string[] };
 export const ITEM_KINDS = KINDS;
@@ -143,6 +154,7 @@ export function claim(t: Ticket, threadId: string, now: number): Station {
   if (station === "build" && t.rework && threadId !== t.builderThreadId) throw new Error(`${t.id} is rework; only its builder ${t.builderThreadId} can claim it.`);
   t.claim = { station, threadId, since: now, heartbeatAt: now, nudgedAt: null };
   if (station === "build") t.state = "Build";
+  if (station === "verify") t.verify = { version: criteriaVersion(t), at: now };
   note(t, now, `claimed for ${station} by ${threadId}`);
   return station;
 }
@@ -191,6 +203,7 @@ export function submit(t: Ticket, threadId: string | undefined, handoff: string,
     if (isCode(t) && !t.outputs.some((o) => o.kind === "commit" || o.kind === "pr")) throw new Error(`${t.id}: a code ticket needs a commit or pr output to leave Verify.`);
     if (isCode(t) && latest(t, c)?.sha?.endsWith("+dirty")) throw new Error(`${t.id}: the check ran on a dirty tree. Commit the work, then run the check again on the clean commit.`);
     t.state = t.kind === "research" || t.outputs.every((o) => o.final) ? "Done" : "Shipping"; // research skips Shipping
+    if (t.verify) t.verify.verdict = "passed";
   }
   if (handoff.trim() !== "") t.handoff = handoff.trim();
   t.claim = null;
@@ -208,6 +221,7 @@ export function reject(t: Ticket, threadId: string | undefined, why: string, now
   t.state = "Ready";
   t.rework = t.builderThreadId !== null;
   t.handoff = `Rework: ${why.trim()}`;
+  if (t.verify) t.verify.verdict = "rejected";
   t.summary = null;
   t.claim = null;
   t.needsInRow = 0;

@@ -205,6 +205,31 @@ test("edit: validates repo and changes an unclaimed Ready ticket", async () => {
   await assert.rejects(harness.behavior.callRpc("edit", { id: "F-1", title: "New" }, { experimental_caller: { kind: "plugin", pluginId: "x" } }), /board/);
 });
 
+test("history: each change path records {at, by, field, before, after}; repo, jira and no-op edits add none", async () => {
+  const { harness, run, board, kv } = await host();
+  const b = (await readBoard(kv));
+  Object.assign(b.tickets[0], { state: "Ready", claim: null, needs: null, parked: true, acceptance: ["a1"] });
+  await kv.set("board", b);
+  const cli = await run(["edit", "F-1", "--title", "T2", "--acceptance", "a1", "--acceptance", "a2", "--jira", "DB-1"], { threadId: "fore" });
+  assert.equal(cli.exitCode, 0, cli.stderr);
+  await harness.behavior.callRpc("edit", { id: "F-1", body: "desc", acceptance: ["a1", "a2"] }); // board; acceptance unchanged
+  assert.equal((await run(["edit", "F-1", "--depends", "F-1,"], { threadId: "fore" })).exitCode, 1); // refused edits add nothing
+  await harness.behavior.callRpc("set_model", { scope: "ticket", key: "F-1", stage: "verify", field: "model", value: "claude-opus-5-5" });
+  await harness.behavior.callRpc("set_model", { scope: "ticket", key: "F-1", stage: "verify", field: "model", value: null });
+  const t = await board();
+  assert.deepEqual(t.acceptance, ["a1", "a2"]);
+  assert.deepEqual(t.history?.map(({ by, field, before, after }) => [by, field, before, after]), [
+    ["foreman", "title", "t", "T2"],
+    ["foreman", "acceptance", "a1", "a1\na2"],
+    ["human", "description", "", "desc"],
+    ["human", "models", "verify model inherit", "verify model claude-opus-5-5"],
+    ["human", "models", "verify model claude-opus-5-5", "verify model inherit"],
+  ]);
+  assert.ok(t.history!.every((h) => typeof h.at === "number" && h.at > 0));
+  assert.equal((await run(["edit", "F-1", "--acceptance", ""], { threadId: "fore" })).exitCode, 0); // one "" clears
+  assert.deepEqual([(await board()).acceptance, (await board()).history?.at(-1)?.after], [[], ""]);
+});
+
 test("needs: refused without question, why or where, and for actions outside the allow-list", async () => {
   const { run, kv } = await host();
   const b = (await readBoard(kv));

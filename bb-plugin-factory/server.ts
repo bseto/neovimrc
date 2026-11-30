@@ -11,6 +11,7 @@ import {
   ACTIONS, activeCount, addBatch, DEFAULT_CHECK, isCode, MASKED, addOutput, addPlanTickets, docsProject, applyStall, archiveDue, NUDGE_GRACE_MS, type Probe, stallAction, stallDue, claim, decide, held, heartbeat, insideRoot, isFinal, makeSummary, markOutput, MOVE_TO, moveTicket, prioritize, startNow, DEFAULT_POOL, NEEDS_LIMIT, nextDispatches, plannersDue, planOf, plannerBrief, PLAN_NOTE_LINES, isPlanner, settlePlans, OUTPUT_KINDS, proposePlan, askPlanner, answerWorker, setDrafts, editDraft, markReady, raiseNeeds, workerNeeds, REASONS, reject, setArchived,
   KINDS, serialStore, settle, STATES, startState, stationFor, submit, waitsOn,
   type Action, type BatchItem, type Board, type Evidence, type Kind, type Option, type Output, type Reason, type State, type Ticket,
+  recordChange, type ChangeBy,
 } from "./lib/factory.ts";
 import { assertReadOnlyGh, readPr, watchPr, type PrRead } from "./lib/shipping.ts";
 import { blockedBy, checkDeps, graphText, parseDeps } from "./lib/deps.ts";
@@ -60,7 +61,7 @@ export const rpcContract = defineRpcContract({
     output: z.object({ ok: z.boolean() }),
   },
   edit: {
-    input: z.object({ id: z.string(), title: z.string().optional(), body: z.string().optional(), repo: z.string().optional(), jira: z.string().optional(), dependsOn: z.array(z.string()).optional() }),
+    input: z.object({ id: z.string(), title: z.string().optional(), body: z.string().optional(), repo: z.string().optional(), jira: z.string().optional(), dependsOn: z.array(z.string()).optional(), acceptance: z.array(z.string()).optional() }),
     output: z.object({ state: z.string() }),
   },
   /** Human only: change one draft item on a Plan ticket. */
@@ -71,7 +72,7 @@ export const rpcContract = defineRpcContract({
   /** Human only: all drafts of a Plan ticket become Ready tickets at once, or none do. */
   mark_ready: { input: z.object({ id: z.string() }), output: z.object({ ids: z.array(z.string()) }) },
 });
-type Edit = { title?: string; body?: string; repo?: string; jira?: string; dependsOn?: string[] };
+type Edit = { title?: string; body?: string; repo?: string; jira?: string; dependsOn?: string[]; acceptance?: string[] };
 
 const CHANGED = "factory-changed";
 const RUN_TIMEOUT_MS = 15 * 60_000;
@@ -88,6 +89,8 @@ export const RELOAD_COMMAND = `bb plugin build ${SELF} && bb plugin reload facto
 type Note = { text: string; at: number };
 /** Who did a human-only action; ticket log lines name it. */
 type Actor = "board" | "Foreman" | "CoS";
+/** The CoS acts for the human on the board. */
+const changeBy = (a: Actor): ChangeBy => (a === "Foreman" ? "foreman" : "human");
 const text = (t: string) => [{ type: "text" as const, mentions: [], text: t }];
 
 const MAX_VIEW_FILE = 1024 * 1024;
@@ -211,7 +214,7 @@ const usage = `Usage:
   bb factory batch --item <json>...       add several Ready tickets at once, all or none; json {key,title,repo,kind?,body?,jira?,project?,dependsOn?:[key|F-id]}
   bb factory graph [<id>]                  text tree of dependencies ([x] = Done); a blocked ticket never auto-starts
   bb factory models [<id>]                 read-only: model and effort per stage (column defaults, or resolved for one ticket)
-  bb factory edit <id> [--title <text>] [--body <text>] [--repo <path>] [--jira <KEY>] [--depends <ids, "" clears>]  change a ticket no worker holds
+  bb factory edit <id> [--title <text>] [--body <text>] [--repo <path>] [--jira <KEY>] [--depends <ids, "" clears>] [--acceptance <line>]... (all lines; one "" clears)  change a ticket no worker holds
   bb factory dispatch <id>                 claim the next station and start its worker thread
   bb factory evidence <id> --cmd "<command>"  worker/verifier: run the command yourself first, then record that tool call as evidence
   bb factory submit <id> --note <handoff> --headline "<Done|To do|Waiting on X|Failed>: <one sentence>" [--bullet <fact>]...(max 4)
@@ -274,8 +277,13 @@ export default async function plugin(bb: BbPluginApi) {
   };
 
   let models: ModelSettings = (await bb.storage.kv.get<ModelSettings>("modelSettings")) ?? structuredClone(DEFAULT_MODELS);
-  const setModel = async (a: z.infer<typeof rpcContract.set_model.input>) => {
-    if (a.scope === "ticket") await store.ticket(a.key, (t) => (applySetting(models, t, "ticket", a.key, a.stage, a.field, a.value), t.log.push({ at: Date.now(), text: `${a.stage} ${a.field} set to ${a.value ?? "inherit"}` })));
+  const setModel = async (a: z.infer<typeof rpcContract.set_model.input>, by: Actor) => {
+    if (a.scope === "ticket") await store.ticket(a.key, (t) => {
+      const before = t.models?.[a.stage]?.[a.field] ?? "inherit";
+      applySetting(models, t, "ticket", a.key, a.stage, a.field, a.value);
+      recordChange(t, changeBy(by), "models", `${a.stage} ${a.field} ${before}`, `${a.stage} ${a.field} ${a.value ?? "inherit"}`, Date.now());
+      t.log.push({ at: Date.now(), text: `${a.stage} ${a.field} set to ${a.value ?? "inherit"}` });
+    });
     else {
       const next = structuredClone(models);
       applySetting(next, null, a.scope, a.key, a.stage, a.field, a.value);
@@ -545,12 +553,19 @@ export default async function plugin(bb: BbPluginApi) {
       if (t === undefined) throw new Error(`No ticket ${id}. Run "bb factory list".`);
       if (t.claim) throw new Error(`Refused: ${t.id} is held by the ${t.claim.station} worker ${t.claim.threadId}. Edit it when no worker holds it.`);
       if (dependsOn !== undefined) checkDeps(b.tickets, new Map([[t.id, dependsOn]]));
-      const next = { title: f.title?.trim(), body: f.body, repo, jira: f.jira === undefined ? undefined : f.jira.trim() || null, dependsOn };
+      const acceptance = f.acceptance?.map((a) => a.trim()).filter(Boolean);
+      const next = { title: f.title?.trim(), body: f.body, repo, jira: f.jira === undefined ? undefined : f.jira.trim() || null, dependsOn, acceptance };
       const same = (a: unknown, c: unknown) => JSON.stringify(a ?? []) === JSON.stringify(c ?? []);
-      const changed = (Object.keys(next) as (keyof typeof next)[]).filter((k) => next[k] !== undefined && (k === "dependsOn" ? !same(next[k], t[k]) : next[k] !== t[k]));
+      const changed = (Object.keys(next) as (keyof typeof next)[]).filter((k) => next[k] !== undefined && (k === "dependsOn" || k === "acceptance" ? !same(next[k], t[k]) : next[k] !== t[k]));
       if (changed.length === 0) throw new Error(`Nothing to change on ${t.id}.`);
+      const now = Date.now();
+      const asText = (v: unknown) => (Array.isArray(v) ? v.join("\n") : String(v ?? ""));
+      for (const k of changed) {
+        const field = ({ title: "title", body: "description", dependsOn: "dependsOn", acceptance: "acceptance" } as const)[k as "title"];
+        if (field) recordChange(t, changeBy(by), field, asText(t[k]), asText(next[k]), now); // repo and jira stay in the log only
+      }
       Object.assign(t, Object.fromEntries(changed.map((k) => [k, next[k]])));
-      t.log.push({ at: Date.now(), text: `edited: ${changed.join(", ")} by ${by}` });
+      t.log.push({ at: now, text: `edited: ${changed.join(", ")} by ${by}` });
       return structuredClone(t);
     });
   }
@@ -798,7 +813,7 @@ export default async function plugin(bb: BbPluginApi) {
       if (t === undefined || o === undefined) throw new Error("No such output.");
       return o.kind === "commit" ? showCommit(t.repo, o.link) : readOutputFile(t.repo, join(SELF, docsProject(t.repo), "docs"), o.link);
     },
-    set_model: async (a, ctx) => (await actor(ctx, "set models"), await setModel(a), { ok: true }),
+    set_model: async (a, ctx) => (await setModel(a, await actor(ctx, "set models")), { ok: true }),
     foreman_open: async () => ({ threadId: await ensureForeman() }),
     handoff: async (_, ctx) => (await actor(ctx, "hand off the Foreman"), { threadId: await handoffForeman() }),
     reload: async (_, ctx) => {
@@ -1033,10 +1048,10 @@ export default async function plugin(bb: BbPluginApi) {
           case "edit": {
             if (!id) break;
             const names = ["title", "body", "repo", "jira"] as const;
-            const f = flags(args, [...names, "depends"]);
+            const f = flags(args, [...names, "depends", "acceptance"]);
             if (f.rest.length) break;
             const by = await actor(ctx, "edit");
-            const t = await editTicket(id, { ...Object.fromEntries(names.flatMap((n) => (f.all(n).length ? [[n, f.one(n)]] : []))), ...(f.all("depends").length ? { dependsOn: parseDeps(f.one("depends")) } : {}) }, by);
+            const t = await editTicket(id, { ...Object.fromEntries(names.flatMap((n) => (f.all(n).length ? [[n, f.one(n)]] : []))), ...(f.all("depends").length ? { dependsOn: parseDeps(f.one("depends")) } : {}), ...(f.all("acceptance").length ? { acceptance: f.all("acceptance").filter((a) => a.trim() !== "") } : {}) }, by);
             return ok(t, `Edited ${line(t, now)}`);
           }
           case "dispatch": {

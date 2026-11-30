@@ -3,8 +3,8 @@ import assert from "node:assert/strict";
 import { mkdtemp, mkdir, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { artifactIndex, stampAt, toDo } from "./stamp.ts";
-import { activeCount, addBatch, addOutput, addPlanTickets, ticketKey, TICKET_MAX_BYTES, MASKED, applyStall, archiveDue, proposePlan, askPlanner, answerWorker, setDrafts, editDraft, markReady, missingHeadings, startNow, acceptanceOf, startState, claim, decide, DROP, insideRoot, makeSummary, markOutput, moveTicket, nextDispatches, plannersDue, planOf, plannerBrief, settlePlans, prioritize, raiseNeeds, workerNeeds, reject, serialStore, setArchived, settle, stallAction, stallDue, heartbeat, NUDGE_GRACE_MS, submit, waitsOn, type Board, type Ticket } from "./factory.ts";
+import { artifactIndex, criteriaVersion, stampAt, toDo } from "./stamp.ts";
+import { activeCount, addBatch, addOutput, addPlanTickets, ticketKey, TICKET_MAX_BYTES, MASKED, applyStall, archiveDue, proposePlan, askPlanner, answerWorker, setDrafts, editDraft, markReady, missingHeadings, startNow, acceptanceOf, startState, claim, decide, DROP, insideRoot, makeSummary, markOutput, moveTicket, nextDispatches, plannersDue, planOf, plannerBrief, settlePlans, prioritize, raiseNeeds, workerNeeds, reject, serialStore, setArchived, settle, stallAction, stallDue, heartbeat, NUDGE_GRACE_MS, submit, waitsOn, recordChange, type Board, type Ticket } from "./factory.ts";
 
 const ticket = (): Ticket => ({
   id: "F-1", title: "t", body: "", jira: null, repo: "/r", projectId: "p", state: "Ready", claim: null,
@@ -700,4 +700,31 @@ test("acceptanceOf: list lines under the Acceptance checks heading only", () => 
   assert.deepEqual(acceptanceOf("## Goal\nx\n## Acceptance checks\n- [ ] A works\n2. B works\n\n## Files\n- a.ts"), ["A works", "B works"]);
   assert.deepEqual(acceptanceOf("**Acceptance checks**\n* one\nOut of scope:\n- two"), ["one"]);
   assert.deepEqual(acceptanceOf("no heading"), []);
+});
+
+test("history: recordChange skips no-ops; Verify stores the criteria version it checks and its verdict", () => {
+  const t = ticket();
+  recordChange(t, "planner", "title", "t", "t", 1);
+  assert.equal(t.history, undefined);
+  recordChange(t, "worker", "dependsOn", "", "F-2", 1);
+  assert.equal(criteriaVersion(t), 1);
+  recordChange(t, "human", "acceptance", "a", "b", 2);
+  assert.equal(criteriaVersion(t), 2);
+  claim(t, "b", 3);
+  run(t, "b", 0, 4);
+  submit(t, "b", "n", 5);
+  claim(t, "v", 6);
+  assert.deepEqual(t.verify, { version: 2, at: 6 });
+  reject(t, "v", "no", 7);
+  assert.equal(t.verify?.verdict, "rejected");
+  recordChange(t, "human", "acceptance", "b", "c", 8);
+  claim(t, "b", 9);
+  run(t, "b", 0, 10);
+  submit(t, "b", "n", 11);
+  claim(t, "v", 12);
+  assert.deepEqual(t.verify, { version: 3, at: 12 }); // a new Verify run checks the new version
+  run(t, "v", 0, 13);
+  addOutput(t, "v", "commit", "abc", "", 14);
+  submit(t, "v", "", 15);
+  assert.equal(t.verify?.verdict, "passed");
 });

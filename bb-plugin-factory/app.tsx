@@ -3,11 +3,12 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import type { CSSProperties, PointerEvent as ReactPointerEvent, ReactNode } from "react";
 import { definePluginApp, Markdown, ThreadChat, useBbNavigate, useRealtime, useRpc } from "@get-bb/plugin-sdk/app";
 import type { FactoryState, Output, rpcContract, Ticket } from "./server";
+import type { ChangeBy, ChangeField } from "./lib/factory";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { Input } from "@/components/ui/input";
 import { cn } from "@/lib/utils";
-import { archivedFrom, artifactIndex, stampAt, toDo } from "./lib/stamp";
+import { archivedFrom, artifactIndex, criteriaVersion, stampAt, toDo } from "./lib/stamp";
 import { blockedBy } from "./lib/deps";
 import { chip, EFFORTS, MODELS, modelLabel, projectKey, repoTagOf, resolve, STAGE_LABEL, STAGES } from "./lib/models";
 import type { Stage } from "./lib/models";
@@ -171,17 +172,18 @@ function headline(t: Ticket, s: FactoryState): string {
   return `${t.state}: ${t.title}`;
 }
 
-type Fields = { title: string; body: string; repo: string; jira: string };
+type Fields = { title: string; body: string; repo: string; jira: string; acceptance: string[] };
 
 /** Edits an unclaimed ticket; the server refuses if a worker claimed it meanwhile. */
 function EditForm({ t, act, done }: { t: Ticket; act: Actions; done: () => void }) {
-  const [f, setF] = useState<Fields>({ title: t.title, body: t.body, repo: t.repo, jira: t.jira ?? "" });
-  const field = (k: keyof Fields) => ({ value: f[k], onChange: (e: { target: { value: string } }) => setF({ ...f, [k]: e.target.value }) });
+  const [f, setF] = useState({ title: t.title, body: t.body, repo: t.repo, jira: t.jira ?? "", acceptance: (t.acceptance ?? []).join("\n") });
+  const field = (k: keyof typeof f) => ({ value: f[k], onChange: (e: { target: { value: string } }) => setF({ ...f, [k]: e.target.value }) });
   return (
-    <form className="flex flex-col gap-1.5" onSubmit={(e) => { e.preventDefault(); act.edit(t.id, f).then(done, () => {}); }}>
+    <form className="flex flex-col gap-1.5" onSubmit={(e) => { e.preventDefault(); act.edit(t.id, { ...f, acceptance: f.acceptance.split("\n") }).then(done, () => {}); }}>
       <div className="cos-sec">Edit ticket</div>
       <Input aria-label="Title" placeholder="Title" required {...field("title")} />
       <textarea aria-label="Body" placeholder="Body" rows={4} className="w-full rounded-md border border-input bg-transparent px-2 py-1 text-xs" {...field("body")} />
+      <textarea aria-label="Acceptance criteria, one per line" placeholder="Acceptance criteria · one per line" rows={3} className="w-full rounded-md border border-input bg-transparent px-2 py-1 text-xs" {...field("acceptance")} />
       <Input aria-label="Repo" placeholder="/absolute/path/to/repo" required {...field("repo")} />
       <Input aria-label="Jira key" placeholder="Jira key (optional)" {...field("jira")} />
       <div className="flex gap-1.5">
@@ -742,6 +744,48 @@ const WIN_STAGES = ["build", "verify", "ship"] as const;
 const WIN_SELECT = "min-h-9 w-full border border-input bg-background px-2 text-xs";
 
 /** The large ticket window (a full-screen sheet on a phone). Left: details, model per stage, same-plan tickets. Right: agent panel (later tickets). */
+const BY_VAR: Record<ChangeBy, string> = { human: "needs", planner: "plan", worker: "build", foreman: "verify" };
+const FIELD_LABEL: Record<ChangeField, string> = { title: "Title", description: "Description", acceptance: "Criteria", dependsOn: "Depends on", models: "Model" };
+const when = (at: number) => new Date(at).toLocaleString([], { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
+
+/** The criteria version Verify checked, next to its verdict; flags criteria that changed after it started. */
+function VerifyBadge({ v, now }: { v: NonNullable<Ticket["verify"]>; now: number }) {
+  const color = v.verdict === "passed" ? "var(--fx-done)" : v.verdict === "rejected" ? "var(--cos-c-bad)" : "var(--fx-verify)";
+  return (
+    <span className="text-[11px]" title={`Verify started ${when(v.at)}`}>
+      <span style={{ color }}>Verify {v.verdict ?? "checking"}</span>
+      <span className="text-muted-foreground"> · checked v{v.version}</span>
+      {v.version !== now ? <span style={{ color: "var(--fx-needs)" }}> · criteria changed since</span> : null}
+    </span>
+  );
+}
+
+/** Who changed title, description, criteria, dependencies or models, newest first. Criteria rows carry their version. */
+function History({ t, sec }: { t: Ticket; sec: string }) {
+  let v = 1;
+  const rows = (t.history ?? []).map((h) => ({ ...h, v: h.field === "acceptance" ? ++v : null })).reverse();
+  const flat = (x: string) => x.replace(/\n+/g, " · ") || "none";
+  return (
+    <section className="flex flex-col">
+      <h3 className={cn(sec, "border-b border-border pb-2")}>History <span className="ml-1 normal-case tracking-normal text-muted-foreground">{rows.length} change{rows.length === 1 ? "" : "s"}</span></h3>
+      <ol className="flex flex-col">
+        {rows.map((h, i) => (
+          <li key={i} className="flex flex-wrap items-baseline gap-x-3 gap-y-0.5 border-b border-border px-2 py-2 text-[12px] md:flex-nowrap">
+            <span className="fx-mono w-28 shrink-0 text-[11px] text-muted-foreground">{when(h.at)}</span>
+            <span className="w-14 shrink-0 font-semibold" style={{ color: `var(--fx-${BY_VAR[h.by]})` }}>{h.by}</span>
+            <span className="w-24 shrink-0 text-muted-foreground">{FIELD_LABEL[h.field]}{h.v ? ` v${h.v}` : ""}</span>
+            <span className="flex w-full min-w-0 items-baseline gap-1.5 md:w-auto md:flex-1" title={`${h.before}\n→\n${h.after}`}>
+              <span className="min-w-0 max-w-[45%] shrink-0 truncate text-muted-foreground line-through">{flat(h.before)}</span>
+              <span aria-label="changed to" className="shrink-0 text-muted-foreground">→</span>
+              <span className="min-w-0 flex-1 truncate">{flat(h.after)}</span>
+            </span>
+          </li>
+        ))}
+      </ol>
+    </section>
+  );
+}
+
 function TicketWindow({ s, id, act, rpc, report, refetch, compact, open, close }: { s: FactoryState; id: string; act: Actions; rpc: Rpc; report: (e: unknown) => void; refetch: () => void; compact: boolean; open: (id: string) => void; close: () => void }) {
   const t = s.tickets.find((x) => x.id === id);
   const closeRef = useRef<HTMLButtonElement>(null);
@@ -793,7 +837,10 @@ function TicketWindow({ s, id, act, rpc, report, refetch, compact, open, close }
                 {canEdit && !editing ? <button type="button" className="ml-auto flex items-center gap-1 text-[11px] font-semibold text-muted-foreground hover:text-foreground" onClick={() => setEditing(true)}><Icon name="Pencil" className="size-3" /> Edit directly</button> : null}
               </div>
               {editing && canEdit ? <EditForm t={t} act={act} done={() => setEditing(false)} /> : t.body.trim() ? <div className="text-[13px] leading-relaxed"><Markdown content={t.body} /></div> : <p className="text-muted-foreground">No description.</p>}
-              <div className="fx-label text-[10px] text-muted-foreground">Acceptance criteria · Verify checks these</div>
+              <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
+                <span className="fx-label text-[10px] text-muted-foreground">Acceptance criteria · Verify checks these · v{criteriaVersion(t)}</span>
+                {t.verify ? <VerifyBadge v={t.verify} now={criteriaVersion(t)} /> : null}
+              </div>
               {t.acceptance?.length ? (
                 <ul className="flex flex-col gap-2">
                   {t.acceptance.map((a, i) => <li key={i} className="flex items-start gap-2.5 text-[13px]"><span aria-hidden className="mt-0.5 size-3.5 shrink-0 border border-[#7aa2f7]" />{a}</li>)}
@@ -827,6 +874,7 @@ function TicketWindow({ s, id, act, rpc, report, refetch, compact, open, close }
                 })}
               </section>
             )}
+            {t.history?.length ? <History t={t} sec={sec} /> : null}
             {plan ? (
               <section className="flex flex-col gap-1">
                 <h3 className={sec}>From the same plan <span className="ml-1 normal-case tracking-normal text-muted-foreground">{plan.id} · {siblings.length} ticket{siblings.length === 1 ? "" : "s"}</span></h3>
