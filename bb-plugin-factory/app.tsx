@@ -566,10 +566,10 @@ function BoardView({ s, now, act, showArchived, openTicket, rpc, report, refetch
             </h2>
             <div className="flex shrink-0 flex-wrap items-center gap-1 px-1 text-[11px] text-muted-foreground">
               {st ? <span className="fx-tag text-foreground">{chip(s.models.column[st])}</span> : HINT[col] ? <span>{HINT[col]}</span> : null}
-              {col === "Plan" ? <span className="border border-dashed px-1.5 text-[10px] uppercase" style={{ color: "var(--cos-ac)", borderColor: "var(--cos-ac)" }}>Outside pool</span> : null}
+              {col === "Plan" ? <span className="border border-dashed px-1.5 text-[10px]" style={{ color: "var(--cos-ac)", borderColor: "var(--cos-ac)" }}>Outside pool</span> : null}
             </div>
             {st && panel === col ? <ColumnPanel s={s} stage={st} rpc={rpc} report={report} refetch={refetch} /> : null}
-            <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto overflow-x-hidden p-2">
+            <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto overflow-x-hidden px-1.5 py-2 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
               {items.map((t) => <TicketCard key={t.id} t={t} s={s} now={now} act={act} openTicket={openTicket} />)}
             </div>
           </section>
@@ -704,10 +704,10 @@ function FloorView({ s, now, rpc, report, refetch }: { s: FactoryState; now: num
             return (
               <section key={l.col} aria-label={l.label} style={colAccent(l.col)} className="fx-col relative flex min-w-0 flex-col gap-2 border border-border bg-background/60 p-2">
                 <Corners />
-                <h3 className="flex items-center gap-2 px-1" style={{ color: "var(--cos-ac)" }}>
+                <h3 className="flex flex-wrap items-center gap-x-2 px-1" style={{ color: "var(--cos-ac)" }}>
                   <span className="inline-block h-2.5 w-2.5 shrink-0" style={{ background: "var(--cos-ac)" }} />
                   <span className="fx-title whitespace-nowrap text-base">{l.label}</span>
-                  <span className="min-w-0 truncate whitespace-nowrap text-[11px] text-muted-foreground" title={count}>{count}</span>
+                  <span className="whitespace-nowrap text-[11px] text-muted-foreground">{count}</span>
                   {l.stage ? (
                     <button type="button" aria-label={`${l.label} lane settings`} aria-expanded={panel === l.col} className="ml-auto p-1 text-muted-foreground hover:text-foreground" onClick={() => setPanel(panel === l.col ? null : l.col)}>
                       <Icon name="SlidersHorizontal" className="size-3.5" />
