@@ -316,6 +316,11 @@ test("plan: Plan tickets are dispatched and requeue to Plan", () => {
   assert.equal(t.state, "Plan");
 });
 
+test("stampAt: an unarchive does not count as finishing", () => {
+  const t = { ...ticket(), state: "Done" as const, log: [{ at: 5, text: "all outputs final -> Done" }, { at: 9, text: "unarchived -> Done" }] };
+  assert.equal(stampAt(t), 5);
+});
+
 test("stampAt: Done shows the time of the -> Done log entry; others show the last entry", () => {
   const t = { ...ticket(), state: "Done" as const, log: [{ at: 1, text: "added" }, { at: 5, text: "verify passed by p2 -> Done" }, { at: 9, text: "note" }] };
   assert.equal(stampAt(t), 5);

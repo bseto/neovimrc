@@ -15,6 +15,7 @@ import { useIsCompactViewport } from "@/components/ui/hooks/use-compact-viewport
 const COL_STAGE: Partial<Record<string, Stage>> = { Plan: "plan", Build: "build", Verify: "verify", Shipping: "ship" };
 const COL_VAR: Record<string, string> = { Plan: "plan", Ready: "ready", Build: "build", Verify: "verify", "Needs human": "needs", Shipping: "ship", Done: "done", Archived: "ready" };
 const Corners = () => <>{["tl", "tr", "bl", "br"].map((c) => <i key={c} className={`fx-c ${c}`} aria-hidden />)}</>;
+const HINT: Record<string, string> = { Ready: "Click a card to set per-stage models", "Needs human": "Agent holds its slot until you answer", Done: "Newest first", Archived: "Hidden from the board" };
 const COLUMNS = ["Plan", "Ready", "Build", "Verify", "Needs human", "Shipping", "Done"] as const;
 
 function useFactory() {
@@ -44,6 +45,7 @@ function villagerState(t: Ticket, s: FactoryState, now: number): Villager | null
   return status === "idle" || status === "archived" ? "idle" : "working";
 }
 
+const commitOf = (t: Ticket) => t.outputs.find((o) => o.kind === "commit")?.link.slice(0, 7);
 const ago = (ms: number) => (ms < 90_000 ? `${Math.max(0, Math.round(ms / 1000))}s` : ms < 5_400_000 ? `${Math.round(ms / 60_000)}m` : `${Math.round(ms / 3_600_000)}h`);
 // Board look copied from the v1 chief-of-staff board (BOARD_CSS in bb-plugin-chief-of-staff/app.tsx).
 // Glow only in dark mode, where it stays readable; cos-pulse glows in both themes.
@@ -219,7 +221,7 @@ function TicketCard({ t, s, now, act, openModels }: { t: Ticket; s: FactoryState
   const live = t.state === "Needs human" || ((t.state === "Build" || t.state === "Verify") && t.claim !== null);
   return (
     <div
-      className={cn("cos-card relative flex min-w-0 shrink-0 flex-col gap-2 border border-border bg-card p-3 text-xs hover:border-ring", live && "cos-pulse", t.state === "Dropped" && "opacity-50")}
+      className={cn("cos-card relative flex min-w-0 shrink-0 flex-col gap-2 border border-border bg-card text-xs hover:border-ring", t.state === "Done" && !open ? "p-2" : "p-3", live && "cos-pulse", t.state === "Dropped" && "opacity-50")}
     >
       <Corners />
       <button type="button" aria-expanded={open} onClick={() => { setOpen(!open); if (t.state === "Ready") openModels({ kind: "ticket", id: t.id }); }} className="flex min-w-0 flex-col gap-1 text-left">
@@ -230,22 +232,25 @@ function TicketCard({ t, s, now, act, openModels }: { t: Ticket; s: FactoryState
           {t.jira ? <span className="fx-mono shrink-0 bg-secondary px-1.5 text-[10px]">{t.jira}</span> : null}
         </span>
         <span className="fx-title w-full" style={{ color: "var(--cos-ac)" }}>{t.title}</span>
-        <span className="fx-mono text-[10px] text-muted-foreground" title={t.state === "Done" ? "Done time" : "Last change"}>
-          {t.claim ? `working ${ago(now - t.claim.since)}` : `${t.state === "Done" ? "Done " : ""}${stampAt(t) === null ? "-" : new Date(stampAt(t)!).toLocaleString()}`}
-        </span>
-        <span className="w-full truncate font-semibold leading-snug text-foreground">{headline(t, s)}</span>
+        {t.state === "Done" && !open ? null : (
+          <span className="fx-mono text-[10px] text-muted-foreground" title="Last change">
+            {t.claim ? `working ${ago(now - t.claim.since)}` : stampAt(t) === null ? "-" : `${t.state === "Ready" ? "Queued" : t.state === "Done" ? "Done" : "Changed"} ${ago(now - stampAt(t)!)}${t.state === "Ready" ? "" : " ago"}`}
+          </span>
+        )}
+        {t.state === "Done" && !open ? null : <span className="w-full truncate font-semibold leading-snug text-foreground">{headline(t, s)}</span>}
       </button>
       <div className="flex min-w-0 flex-wrap items-center gap-1 text-[10px]">
         <span className="inline-flex border border-input">
           <span className="px-1.5 py-0.5">{repoTagOf(t)}</span>
           {t.projectTag ? <span className="border-l border-input bg-muted px-1.5 py-0.5">{t.projectTag}</span> : null}
         </span>
+        {t.state === "Done" && commitOf(t) ? <span className="fx-mono bg-secondary px-1.5 py-0.5" style={{ color: "var(--cos-ac)" }} title="Commit">{commitOf(t)}</span> : null}
         {Object.keys(t.models ?? {}).map((st) => <span key={st} className="border border-dashed px-1.5 py-0.5" style={{ color: "var(--cos-ac)", borderColor: "var(--cos-ac)" }}>Override: {STAGE_LABEL[st as Stage] ?? st}</span>)}
         {stage ? <span className="text-muted-foreground" title="Resolved: ticket > project > repo > column">{chip(resolve(s.models, t, stage))}</span> : null}
       </div>
       {t.claim ? <div className="fx-bar" title={`${t.claim.station} station`}><i style={{ width: `${({ plan: 33, build: 66, verify: 100 } as const)[t.claim.station]}%` }} /></div> : null}
       {art >= 0 && (t.state === "Done" || t.state === "Archived") ? <OutputLink t={t} i={art} act={act} label="Open artifact" /> : null}
-      {t.outputs.length ? (
+      {t.outputs.length && !(t.state === "Done" && !open) ? (
         <div className="flex min-w-0 flex-wrap items-center gap-1">
           {t.outputs.map((o, i) => (
             <span key={i} className="contents">
@@ -514,14 +519,14 @@ function BoardView({ s, now, act, showArchived, openModels, rpc, report, refetch
       <style>{BOARD_CSS}</style>
       {(showArchived ? [...COLUMNS, "Archived" as const] : COLUMNS).map((col) => {
         const items = s.tickets.filter((t) => t.state === col || (col === "Done" && t.state === "Dropped")); // Dropped shows greyed under Done
+        if (col === "Done") items.sort((a, b) => (stampAt(b) ?? 0) - (stampAt(a) ?? 0)); // newest first
         const count = col === "Needs human" ? `${items.length}/${s.limits.needs}` : String(items.length);
         const st = COL_STAGE[col];
-        const slim = items.length === 0 && col !== "Plan" && !st;
         return (
-          <section key={col} aria-label={col} style={colAccent(col)} className={cn("fx-col relative flex min-h-0 shrink-0 snap-start flex-col gap-2 border border-border bg-background/60 p-2", slim ? "w-11 min-w-11" : "w-[280px] min-w-[280px] flex-1", col === "Plan" && "border-dashed")}>
+          <section key={col} aria-label={col} style={colAccent(col)} className={cn("fx-col relative flex min-h-0 shrink-0 snap-start flex-col gap-2 border border-border bg-background/60 p-2", "min-w-[170px] flex-1 basis-0", col === "Plan" && "border-dashed")}>
             <Corners />
-            <h2 className={cn("flex shrink-0 items-center gap-2 px-1", slim && "flex-col")} style={{ color: "var(--cos-ac)" }}>
-              <span className={cn("fx-label", slim && "[writing-mode:vertical-rl]")}>{col}</span>
+            <h2 className={"flex shrink-0 items-center gap-2 px-1"} style={{ color: "var(--cos-ac)" }}>
+              <span className={"fx-label"}>{col}</span>
               <span className="fx-count">{count}</span>
               {st ? (
                 <button type="button" aria-label={`${col} column settings`} aria-expanded={panel === col} className="ml-auto p-1 text-muted-foreground hover:text-foreground" onClick={() => setPanel(panel === col ? null : col)}>
@@ -529,12 +534,10 @@ function BoardView({ s, now, act, showArchived, openModels, rpc, report, refetch
                 </button>
               ) : null}
             </h2>
-            {!slim ? (
-              <div className="flex shrink-0 flex-wrap items-center gap-1 px-1 text-[11px] text-muted-foreground">
-                {st ? <span className="fx-tag text-foreground">{chip(s.models.column[st])}</span> : col === "Ready" ? <span>Click a card to set per-stage models</span> : null}
-                {col === "Plan" ? <span className="border border-dashed px-1.5 text-[10px] uppercase" style={{ color: "var(--cos-ac)", borderColor: "var(--cos-ac)" }}>Outside pool</span> : null}
-              </div>
-            ) : null}
+            <div className="flex shrink-0 flex-wrap items-center gap-1 px-1 text-[11px] text-muted-foreground">
+              {st ? <span className="fx-tag text-foreground">{chip(s.models.column[st])}</span> : HINT[col] ? <span>{HINT[col]}</span> : null}
+              {col === "Plan" ? <span className="border border-dashed px-1.5 text-[10px] uppercase" style={{ color: "var(--cos-ac)", borderColor: "var(--cos-ac)" }}>Outside pool</span> : null}
+            </div>
             {st && panel === col ? <ColumnPanel s={s} stage={st} rpc={rpc} report={report} refetch={refetch} /> : null}
             <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto overflow-x-hidden p-2">
               {items.map((t) => <TicketCard key={t.id} t={t} s={s} now={now} act={act} openModels={openModels} />)}
@@ -553,7 +556,6 @@ const LANES = [
   { col: "Shipping", label: "Shipping", stage: "ship" as Stage, noun: "agent" },
   { col: "Needs human", label: "Waiting on you", stage: null, noun: "agent" },
 ] as const;
-const commitOf = (t: Ticket) => t.outputs.find((o) => o.kind === "commit")?.link.slice(0, 7);
 
 /** One worker: ticket, current step (last log line), time spent, model and effort. Never time left. */
 function AgentCard({ t, s, now, col }: { t: Ticket; s: FactoryState; now: number; col: string }) {
@@ -566,13 +568,21 @@ function AgentCard({ t, s, now, col }: { t: Ticket; s: FactoryState; now: number
   return (
     <div className={cn("cos-card relative flex min-w-0 flex-col gap-1.5 border border-border bg-card p-3 text-xs", v === "stuck" && "border-destructive")} style={colAccent(col)}>
       <Corners />
-      <div className="flex items-center gap-2">
-        <span className="fx-mono whitespace-nowrap text-[11px] text-muted-foreground">{t.id}</span>
-        <span className="fx-tag">{t.claim?.station ?? t.kind ?? "code"}</span>
-        <span className="flex-1" />
-        <span className="fx-mono whitespace-nowrap text-[10px]" style={{ color: v === "stuck" ? "var(--cos-c-bad)" : "var(--cos-ac)" }}>{spent}</span>
+      <div className="flex min-w-0 gap-2">
+        <span className="relative grid size-10 shrink-0 place-items-center border" style={{ borderColor: "var(--cos-ac)", color: "var(--cos-ac)" }} aria-hidden>
+          <Icon name="Bot" className="size-5" />
+          {v === "waiting" ? <i className="absolute -right-1.5 -top-1.5 grid size-3.5 place-items-center text-[9px] font-bold not-italic text-black" style={{ background: "var(--fx-needs)" }}>?</i> : null}
+        </span>
+        <div className="flex min-w-0 flex-1 flex-col">
+          <div className="flex items-center gap-2">
+            <span className="fx-mono whitespace-nowrap text-[11px] text-muted-foreground">{t.id}</span>
+            <span className="fx-tag">{t.claim?.station ?? t.kind ?? "code"}</span>
+            <span className="flex-1" />
+            <span className="fx-mono whitespace-nowrap text-[10px]" style={{ color: v === "stuck" ? "var(--cos-c-bad)" : "var(--cos-ac)" }}>{spent}</span>
+          </div>
+          <button type="button" disabled={!threadId || threadId.startsWith("pending-")} onClick={() => navigate.toThread(threadId)} className="fx-title truncate text-left" style={{ color: "var(--cos-ac)" }} title={t.title}>{t.title}</button>
+        </div>
       </div>
-      <button type="button" disabled={!threadId || threadId.startsWith("pending-")} onClick={() => navigate.toThread(threadId)} className="fx-title text-left" style={{ color: "var(--cos-ac)" }} title={t.title}>{t.title}</button>
       <div className="line-clamp-2 text-foreground" title={step}>{step}</div>
       {t.claim ? <div className="fx-bar"><i style={{ width: `${({ plan: 33, build: 66, verify: 100 } as const)[t.claim.station]}%` }} /></div> : null}
       <div className="fx-mono text-[10px] text-muted-foreground">{stage ? chip(resolve(s.models, t, stage)) : "no model · holds slot"} · {repoTagOf(t)}</div>
@@ -625,7 +635,7 @@ function FloorView({ s, now, rpc, report, refetch }: { s: FactoryState; now: num
   const { pool, active } = s.limits;
   const setPool = (n: number) => { if (n >= 1 && n <= 50) void rpc.call("set_pool", { size: n }).then(refetch, report); };
   const stack = (label: string, count: number, col: string, body: ReactNode) => (
-    <div className="flex min-w-0 shrink-0 flex-col gap-2 md:w-[230px]" style={colAccent(col)}>
+    <div className="flex min-w-0 shrink-0 flex-col gap-2 md:w-[230px] md:shrink-0" style={colAccent(col)}>
       <div className="flex items-baseline justify-between"><span className="fx-label" style={{ color: "var(--cos-ac)" }}>{label}</span><span className="fx-head text-2xl font-bold" style={{ fontFamily: "var(--fx-head)", color: "var(--cos-ac)" }}>{count}</span></div>
       <div className="cos-card relative flex min-h-[150px] flex-col gap-1.5 border bg-card p-3 text-xs" style={{ borderColor: "var(--cos-ac)", boxShadow: "4px 4px 0 -1px var(--background), 4px 4px 0 0 var(--cos-ac), 8px 8px 0 -1px var(--background), 8px 8px 0 0 var(--cos-ac)" }}>
         <Corners />{body}
@@ -656,7 +666,7 @@ function FloorView({ s, now, rpc, report, refetch }: { s: FactoryState; now: num
             <div className="mt-auto text-muted-foreground">{active >= pool ? "Waits for a free slot" : "Starts now"}</div>
           </>
         ) : <div className="m-auto text-muted-foreground">Nothing ready</div>)}
-        <div className="grid min-w-0 flex-1 grid-cols-1 gap-3 md:grid-cols-4">
+        <div className="grid min-w-0 flex-1 grid-cols-1 gap-3 md:grid-cols-[repeat(auto-fit,minmax(230px,1fr))]">
           {LANES.map((l) => {
             const items = l.col === "Shipping" ? [] : s.tickets.filter((t) => t.state === l.col && t.claim !== null);
             const agents = l.col === "Shipping" ? 1 : items.length;
@@ -703,6 +713,8 @@ function FactoryPage() {
   const [tab, setTab] = useState<"board" | "floor" | "both">("both");
   const [chatId, setChatId] = useState<string | null>(null);
   const [showArchived, setShowArchived] = useState(false);
+  const [showPool, setShowPool] = useState(false);
+  const setPool = (n: number) => { if (n >= 1 && n <= 50) void rpc.call("set_pool", { size: n }).then(refetch, report); };
   const [models, setModels] = useState<Target | null>(null);
   const [view, setView] = useState<{ id: string; index: number } | null>(null);
   const [busy, setBusy] = useState<"handoff" | "reload" | null>(null);
@@ -731,24 +743,24 @@ function FactoryPage() {
               </button>
             ))}
           </div>
-          <span className="text-xs text-muted-foreground">Lease {data ? Math.round(data.leaseMs / 60_000) : "–"} min · Active workers {data?.limits.active ?? "–"}/{data?.limits.pool ?? "–"} · tickets move only through <code>bb factory</code> gates</span>
-          <label className="flex items-center gap-1.5 text-xs text-muted-foreground">
-            <input type="checkbox" checked={showArchived} onChange={(e) => setShowArchived(e.target.checked)} />
-            Show archived{data ? ` (${data.tickets.filter((t) => t.state === "Archived").length})` : ""}
-          </label>
-          <Button size="sm" variant="outline" className="ml-auto" onClick={() => rpc.call("foreman_open").then((r) => setChatId(r.threadId), report)}>
-            <Icon name="MessageSquare" className="size-3.5" />
-            {data?.foremanThreadId ? "Open Foreman" : "Start Foreman"}
-          </Button>
-          {data?.foremanThreadId ? (
-            <Button size="sm" variant="ghost" disabled={busy !== null} onClick={() => run("handoff")}>
-              {busy === "handoff" ? "Waiting for handoff…" : "Handoff + clear Foreman"}
+          <span className="text-xs text-muted-foreground" title="A worker holds a lease on its ticket. The lease renews on activity. 20m quiet = nudge, 40m = park, stalls again = Needs human. Tickets move only through bb factory commands that check gates.">Stall check: nudge at {data ? Math.round(data.leaseMs / 60_000) : "–"}m quiet · Active {data?.limits.active ?? "–"}/{data?.limits.pool ?? "–"}</span>
+          <span className="ml-auto flex items-center gap-1">
+            {showPool && data ? (
+              <span role="group" aria-label="Agents in parallel" className="inline-flex items-center border border-input text-xs">
+                <button type="button" aria-label="Fewer agents" disabled={data.limits.pool <= 1} className="px-2 py-1 hover:bg-state-hover disabled:opacity-40" onClick={() => setPool(data.limits.pool - 1)}>−</button>
+                <span className="fx-mono min-w-6 text-center font-bold" aria-live="polite">{data.limits.pool}</span>
+                <button type="button" aria-label="More agents" disabled={data.limits.pool >= 50} className="px-2 py-1 hover:bg-state-hover disabled:opacity-40" onClick={() => setPool(data.limits.pool + 1)}>+</button>
+              </span>
+            ) : null}
+            <button type="button" aria-label="Reload factory" title="Reload factory" disabled={busy !== null} onClick={() => run("reload")}><Icon name="RefreshCw" className={cn("grid size-8 place-items-center rounded hover:bg-state-hover disabled:opacity-40", "size-4", busy === "reload" && "animate-spin")} /></button>
+            <button type="button" aria-label="Show archived" aria-pressed={showArchived} title={`Show archived${data ? ` (${data.tickets.filter((t) => t.state === "Archived").length})` : ""}`} className={cn("grid size-8 place-items-center rounded hover:bg-state-hover disabled:opacity-40", showArchived && "bg-secondary")} onClick={() => setShowArchived(!showArchived)}><Icon name="Archive" className="size-4" /></button>
+            <button type="button" aria-label="Set pool" aria-pressed={showPool} title="Set pool (agents in parallel)" className={cn("grid size-8 place-items-center rounded hover:bg-state-hover disabled:opacity-40", showPool && "bg-secondary")} onClick={() => setShowPool(!showPool)}><Icon name="SlidersHorizontal" className="size-4" /></button>
+            {data?.foremanThreadId ? <button type="button" aria-label="Handoff + clear Foreman" title="Handoff + clear Foreman" disabled={busy !== null} onClick={() => run("handoff")}><Icon name="RotateCcw" className={cn("grid size-8 place-items-center rounded hover:bg-state-hover disabled:opacity-40", "size-4", busy === "handoff" && "animate-spin")} /></button> : null}
+            <Button size="sm" variant="outline" onClick={() => rpc.call("foreman_open").then((r) => setChatId(r.threadId), report)}>
+              <Icon name="MessageSquare" className="size-3.5" />
+              {data?.foremanThreadId ? "Open Foreman" : "Start Foreman"}
             </Button>
-          ) : null}
-          <Button size="sm" variant="outline" disabled={busy !== null} onClick={() => run("reload")}>
-            <Icon name="RefreshCw" className="size-3.5" />
-            {busy === "reload" ? "Reloading…" : "Reload factory"}
-          </Button>
+          </span>
         </div>
         {error === null ? null : <p role="alert" className="mt-3 whitespace-pre-wrap text-sm text-destructive"><CopyText text={error} /></p>}
         <div className="mt-3 flex min-h-0 flex-1 flex-col">

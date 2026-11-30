@@ -1,7 +1,7 @@
 /** Time shown on a card: a Done ticket shows when it became Done (from its log); others show the last log entry. */
 export function stampAt(t: { state: string; log: { at: number; text: string }[] }): number | null {
   const l = t.log;
-  const done = t.state === "Done" ? [...l].reverse().find((e) => e.text.endsWith("-> Done")) : undefined;
+  const done = t.state === "Done" ? [...l].reverse().find((e) => e.text.endsWith("-> Done") && !e.text.startsWith("unarchived")) : undefined;
   return (done ?? l.at(-1))?.at ?? null;
 }
 
