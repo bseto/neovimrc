@@ -1,0 +1,606 @@
+// Factory v2 backend: a local ticket store, atomic claims with leases, tool-captured evidence,
+// server gates, Needs human cards and a stall ladder. The rules live in lib/factory.ts.
+import { spawn } from "node:child_process";
+import { createHash, randomUUID } from "node:crypto";
+import { mkdir, readFile, realpath, stat, writeFile } from "node:fs/promises";
+import { homedir } from "node:os";
+import { isAbsolute, join } from "node:path";
+import { defineRpcContract, type BbPluginApi } from "@get-bb/plugin-sdk";
+import { z } from "zod";
+import {
+  addOutput, applyStall, checkHuman, claim, decide, heartbeat, insideRoot, isFinal, makeSummary, markOutput, NEEDS_LIMIT, nextDispatches, OUTPUT_KINDS, raiseNeeds, REASONS, reject,
+  serialStore, settle, STATES, stallStep, stationFor, submit, waitsOn, WIP_LIMIT,
+  type Board, type Evidence, type Option, type Output, type Reason, type State, type Ticket,
+} from "./lib/factory";
+
+export type { Board, Evidence, Output, Ticket };
+export type FactoryState = {
+  tickets: Ticket[];
+  foremanThreadId: string | null;
+  leaseMs: number;
+  threads: Record<string, { status: string; title: string | null }>;
+  waits: Record<string, "Byron" | "others">;
+  limits: { wip: number; needs: number };
+};
+
+export const rpcContract = defineRpcContract({
+  state: { input: z.null(), output: z.custom<FactoryState>() },
+  dispatch: { input: z.object({ id: z.string() }), output: z.object({ threadId: z.string() }) },
+  decide: { input: z.object({ id: z.string(), index: z.number().int().min(0) }), output: z.object({ state: z.string() }) },
+  evidence_log: { input: z.object({ id: z.string(), evidenceId: z.string() }), output: z.object({ text: z.string() }) },
+  foreman_open: { input: z.null(), output: z.object({ threadId: z.string() }) },
+  mark: { input: z.object({ id: z.string(), index: z.number().int().min(0) }), output: z.object({ state: z.string() }) },
+});
+
+const CHANGED = "factory-changed";
+const RUN_TIMEOUT_MS = 15 * 60_000;
+const MAX_LOG = 4 * 1024 * 1024;
+const PR_TTL = 10 * 60_000;
+const FAIL_BACKOFF = 5 * 60_000;
+const FOREMAN_MODEL = "claude-sonnet-5-5";
+const text = (t: string) => [{ type: "text" as const, mentions: [], text: t }];
+
+/** Runs argv without a shell in `cwd`; returns the exit code and combined output (capped). */
+function capture(argv: string[], cwd: string, signal?: AbortSignal): Promise<{ exitCode: number; out: string }> {
+  return new Promise((resolve) => {
+    const chunks: Buffer[] = [];
+    let size = 0;
+    const child = spawn(argv[0], argv.slice(1), { cwd, signal, timeout: RUN_TIMEOUT_MS, env: { ...process.env, CI: "1" } });
+    const take = (b: Buffer) => {
+      if (size < MAX_LOG) chunks.push(b);
+      size += b.length;
+    };
+    child.stdout.on("data", take);
+    child.stderr.on("data", take);
+    child.on("error", (e) => take(Buffer.from(`\n[factory] ${e.message}\n`)));
+    child.on("close", (code, sig) => {
+      const out = Buffer.concat(chunks).toString("utf8") + (size > MAX_LOG ? "\n[factory] output truncated\n" : "");
+      resolve({ exitCode: code ?? (sig ? 128 : 1), out });
+    });
+  });
+}
+
+function flags(args: string[], names: string[]) {
+  const values: Record<string, string[]> = {};
+  const rest: string[] = [];
+  for (let i = 0; i < args.length; i++) {
+    const name = args[i].startsWith("--") ? args[i].slice(2) : null;
+    if (name !== null && names.includes(name) && i + 1 < args.length) (values[name] ??= []).push(args[++i]);
+    else rest.push(args[i]);
+  }
+  return { one: (n: string) => values[n]?.at(-1) ?? "", all: (n: string) => values[n] ?? [], rest };
+}
+
+const ago = (ms: number) => (ms < 90_000 ? `${Math.round(ms / 1000)}s` : `${Math.round(ms / 60_000)}m`);
+
+function line(t: Ticket, now: number): string {
+  const who = t.claim ? `  [${t.claim.station} ${t.claim.threadId}, quiet ${ago(now - t.claim.heartbeatAt)}]` : "";
+  const why = t.needs ? `  (${t.needs.kind}: ${t.needs.ask})` : "";
+  const ship = t.state === "Shipping" ? `  (waits on ${waitsOn(t)})` : "";
+  return `${t.id.padEnd(5)} ${t.state.padEnd(11)} ${t.title}${t.jira ? ` (${t.jira})` : ""}${who}${why}${ship}`;
+}
+
+function detail(t: Ticket): string {
+  const ev = t.evidence.map((e) => `  ${e.id} ${e.station} exit ${e.exitCode} \`${e.command}\` sha ${e.sha?.replace(/^(\w{8})\w*/, "$1") ?? "-"} thread ${e.threadId} log ${e.logPath}`);
+  const needs = t.needs
+    ? [`Needs human (${t.needs.kind}, from ${t.needs.from}): ${t.needs.ask}`, ...t.needs.options.map((o, i) => `  ${i + 1}. ${o.label} -> ${o.to}`), `Next: ${t.needs.next}`]
+    : [];
+  return [
+    `${t.id}: ${t.title}`,
+    `State: ${t.state}${t.claim ? ` (claimed for ${t.claim.station} by ${t.claim.threadId})` : ""}${t.rework ? " [rework]" : ""}`,
+    `Repo: ${t.repo}`,
+    t.jira ? `Jira: ${t.jira}` : "",
+    t.builderThreadId ? `Builder: ${t.builderThreadId}` : "",
+    "",
+    t.body,
+    "",
+    t.summary ? `Summary: ${[t.summary.headline, ...t.summary.bullets.map((b) => `  - ${b}`)].join("\n")}` : "Summary: none yet",
+    t.handoff ? `Handoff note: ${t.handoff}` : "Handoff note: none yet",
+    `Evidence:${ev.length ? "" : " none"}`,
+    ...ev,
+    `Outputs:${t.outputs.length ? "" : " none yet"}`,
+    ...t.outputs.map((o, i) => `  ${i + 1}. ${o.kind} ${o.link || o.reason} ${o.status}${o.final ? " (final)" : ""}`),
+    ...needs,
+  ].filter((l, i, a) => l !== "" || a[i - 1] !== "").join("\n");
+}
+
+const usage = `Usage:
+  bb factory list [--json]
+  bb factory show <id> [--json]
+  bb factory add <title> --repo <path> [--jira <KEY>] [--body <text>]
+  bb factory dispatch <id>                 claim the next station and start its worker thread
+  bb factory run <id> -- <command...>      worker: run a command, record exit code + log as evidence
+  bb factory submit <id> --note <handoff> --headline "<Done|To do|Waiting on X|Failed>: <one sentence>" [--bullet <fact>]...(max 4)
+                                           worker: pass the station gate; the note is for the next worker, the headline and bullets for the human
+  bb factory reject <id> --note <why> [--headline ... --bullet ...]  verifier: send back to the builder as rework
+  bb factory needs <id> --kind <${REASONS.join("|")}> --ask <text> --option "<label>:<Ready|Build|Verify>"... --next <text> --headline "<Done|To do|Waiting on X|Failed>: <one sentence>" [--bullet <fact>]...(max 4)
+  bb factory output <id> <${OUTPUT_KINDS.join("|")}> [<link>] [--reason <text>]  worker: record what the ticket made
+  bb factory decide <id> <option-number>   human (terminal or Foreman only)
+  bb factory mark <id> <output-number>     human: mark an output final (applied, posted, accepted)
+  bb factory foreman [--clear]             human (terminal only): show or re-create the Foreman, or clear its context
+
+Ready tickets start by themselves (WIP ${WIP_LIMIT} in Build + Verify; no new starts at ${NEEDS_LIMIT} Needs human cards).
+Verify starts after Build. Non-final outputs wait in Shipping; Done comes when all are final.`;
+
+export default async function plugin(bb: BbPluginApi) {
+  const settings = bb.settings.define({
+    leaseMinutes: { type: "number", label: "Lease minutes (quiet this long: nudge; twice this: requeue)", default: 20 },
+  });
+  const leaseMs = Math.max(1, (await settings.get()).leaseMinutes) * 60_000;
+
+  let holders = new Set<string>();
+  const prev = new Map<string, State>(); // last seen state per ticket, to spot transitions
+  let foremanBrief = "";
+  const store = serialStore(bb.storage.kv, (b: Board) => {
+    bb.realtime.publish(CHANGED, {});
+    onBoard(b);
+  });
+  const getForeman = async () => (await bb.storage.kv.get<string>("foremanThreadId")) ?? null;
+  let foremanId = await getForeman();
+  const say = (threadId: string, msg: string) =>
+    bb.sdk.threads.send({ threadId, mode: "auto", input: text(msg) }).catch((e) => bb.log.warn(`send to ${threadId} failed: ${e}`));
+  const tell = (msg: string) => void (foremanId && say(foremanId, `[factory] ${msg}`));
+  const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
+
+  const briefOf = (b: Board) => [
+    "# Factory board (injected at session start; `bb factory list` is live)",
+    ...b.tickets.filter((t) => t.state !== "Done").map((t) => line(t, Date.now())),
+    `Done: ${b.tickets.filter((t) => t.state === "Done").length} tickets.`,
+  ].join("\n");
+
+  /** One line to the Foreman per event that matters; archive workers at Done; start what can start. */
+  function onBoard(b: Board) {
+    holders = new Set(b.tickets.flatMap((t) => (t.claim ? [t.claim.threadId] : [])));
+    foremanBrief = briefOf(b);
+    for (const t of b.tickets) {
+      const was = prev.get(t.id);
+      prev.set(t.id, t.state);
+      if (was === undefined || was === t.state) continue;
+      if (t.state === "Needs human") tell(`${t.id} Needs human (${t.needs?.kind}): ${t.needs?.ask}`);
+      else if (t.state === "Shipping") tell(`${t.id} Shipping, waits on ${waitsOn(t)}.`);
+      else if (t.state === "Done") {
+        tell(`${t.id} Done.`);
+        void archiveWorkers(t);
+      }
+    }
+    void pump();
+  }
+
+  // shortcut: threads still busy at Done are archived on their next idle event; lost on a plugin restart.
+  const archiveLater = new Set<string>();
+  async function archiveWorkers(t: Ticket) {
+    const ids = new Set([t.builderThreadId, ...t.evidence.map((e) => e.threadId)].filter((x): x is string => !!x && !x.startsWith("pending-")));
+    for (const threadId of ids) {
+      const th = await bb.sdk.threads.get({ threadId }).catch(() => null);
+      if (th === null || th.archivedAt !== null) continue;
+      if (th.status === "idle" || th.status === "error") await bb.sdk.threads.archive({ threadId }).catch((e) => bb.log.warn(`archive ${threadId}: ${e}`));
+      else archiveLater.add(threadId);
+    }
+  }
+
+  // Auto-dispatch, one at a time; a failed ticket waits FAIL_BACKOFF before the next try.
+  let pumping = false;
+  let again = false;
+  const failed = new Map<string, number>();
+  async function pump() {
+    if (pumping) return void (again = true);
+    pumping = true;
+    try {
+      for (;;) {
+        again = false;
+        const id = nextDispatches(await store.read()).find((x) => Date.now() - (failed.get(x) ?? 0) > FAIL_BACKOFF);
+        if (id === undefined) {
+          if (again) continue;
+          break;
+        }
+        await dispatch(id).then(
+          () => failed.delete(id),
+          (e) => {
+            if (!failed.has(id)) tell(`${id} dispatch failed: ${errText(e)}`);
+            failed.set(id, Date.now());
+          },
+        );
+      }
+    } finally {
+      pumping = false;
+    }
+  }
+
+  function brief(t: Ticket, station: string): string {
+    return [
+      `You are the factory ${station} worker for ticket ${t.id}. Follow the factory-worker skill.`,
+      `The ticket below is your whole context. Run "bb factory show ${t.id}" for the latest copy.`,
+      "",
+      detail(t),
+    ].join("\n");
+  }
+
+  async function dispatch(id: string): Promise<string> {
+    const pending = `pending-${randomUUID().slice(0, 8)}`;
+    const { t, station, reuse } = await store.ticket(id, (t) => {
+      const reuse = stationFor(t) === "build" && t.rework ? t.builderThreadId : null;
+      const station = claim(t, reuse ?? pending, Date.now());
+      return { t: structuredClone(t), station, reuse };
+    });
+    if (reuse !== null) {
+      await say(reuse, `Rework for ${t.id}. You hold the build claim again.\n\n${detail(t)}`);
+      return reuse;
+    }
+    try {
+      const foreman = await ensureForeman().catch(() => null);
+      // shortcut: `run` executes on the bb server, so workers must share its disk; picks the first connected host. Store a hostId per ticket for multi-machine setups.
+      const host = (await bb.sdk.hosts.list()).find((h) => h.status === "connected");
+      if (host === undefined) throw new Error("No connected host for the worker.");
+      const thread = await bb.sdk.threads.spawn({
+        projectId: t.projectId,
+        environment: { type: "host", hostId: host.id, workspace: { type: "unmanaged", path: t.repo } },
+        title: `${t.id} ${station}: ${t.title}`,
+        prompt: brief(t, station),
+        pluginMetadata: { ticket: t.id, station },
+        ...(foreman ? { parentThreadId: foreman, parentNotifications: "stuck" as const } : {}),
+      });
+      await store.ticket(id, (x) => {
+        if (x.claim?.threadId === pending) x.claim.threadId = thread.id;
+        x.log.push({ at: Date.now(), text: `${station} worker ${thread.id} started` });
+      });
+      return thread.id;
+    } catch (e) {
+      await store.ticket(id, (x) => {
+        if (x.claim?.threadId !== pending) return;
+        x.claim = null;
+        if (station === "build") x.state = "Ready";
+      });
+      throw e;
+    }
+  }
+
+  async function runEvidence(id: string, argv: string[], threadId: string | undefined, signal?: AbortSignal) {
+    const t = (await store.read()).tickets.find((x) => x.id === id.toUpperCase());
+    if (t === undefined) throw new Error(`No ticket ${id}.`);
+    if (threadId === undefined || t.claim?.threadId !== threadId) throw new Error(`${t.id}: only the claim holder (${t.claim?.threadId ?? "none"}) can record evidence.`);
+    const station = t.claim.station;
+    const { exitCode, out } = await capture(argv, t.repo, signal);
+    const sha = await capture(["git", "rev-parse", "HEAD"], t.repo).then((r) => (r.exitCode === 0 ? r.out.trim() : null));
+    const dirty = await capture(["git", "status", "--porcelain"], t.repo).then((r) => r.exitCode === 0 && r.out.trim() !== "");
+    const { storageRootPath } = await bb.sdk.threads.storageLocation({ threadId });
+    const dir = join(storageRootPath, "factory");
+    await mkdir(dir, { recursive: true });
+    return store.ticket(id, async (x) => {
+      if (x.claim?.threadId !== threadId) throw new Error(`${x.id}: claim lost while the command ran.`);
+      const e: Evidence = {
+        id: `e${x.evidence.length + 1}`,
+        threadId,
+        station,
+        command: argv.join(" "),
+        exitCode,
+        sha: sha && dirty ? `${sha}+dirty` : sha,
+        logPath: join(dir, `${x.id}-e${x.evidence.length + 1}.log`),
+        logHash: createHash("sha256").update(out).digest("hex"),
+        tail: out.slice(-1500),
+        at: Date.now(),
+      };
+      await writeFile(e.logPath, out);
+      x.evidence.push(e);
+      heartbeat(x, threadId, e.at);
+      x.log.push({ at: e.at, text: `evidence ${e.id}: \`${e.command}\` exit ${exitCode}` });
+      return e;
+    });
+  }
+
+  async function decideAndTell(id: string, index: number) {
+    let holder: string | null = null;
+    const { o, t } = await store.ticket(id, (t) => {
+      holder = t.claim?.threadId ?? null;
+      return { o: decide(t, index, Date.now()), t: structuredClone(t) };
+    });
+    if (holder !== null) {
+      const resumed = t.claim?.threadId === holder;
+      await say(holder, resumed
+        ? `Human decision on ${t.id}: "${o.label}". You still hold the claim; continue.`
+        : `Human decision on ${t.id}: "${o.label}" -> ${o.to}. Your claim is released; stop work on ${t.id}.`);
+    }
+    return t;
+  }
+
+  // One create at a time, so two pages or a dispatch race cannot make two Foremen.
+  let creating: Promise<string> | null = null;
+  const ensureForeman = () => (creating ??= makeForeman().finally(() => { creating = null; }));
+  async function makeForeman(): Promise<string> {
+    const id = await getForeman();
+    if (id !== null && (await bb.sdk.threads.get({ threadId: id }).then((t) => t.archivedAt === null, () => false))) return (foremanId = id);
+    const personal = (await bb.sdk.projects.list({ includePersonal: true })).find((p) => p.kind === "personal");
+    if (personal === undefined) throw new Error("No personal project to start the Foreman in.");
+    const thread = await bb.sdk.threads.spawn({
+      projectId: personal.id,
+      environment: { type: "host", workspace: { type: "personal" } },
+      title: "Foreman",
+      prompt: "You are the Foreman of my software factory. Follow the factory-foreman skill.",
+      pinned: true,
+      model: FOREMAN_MODEL,
+    });
+    await bb.storage.kv.set("foremanThreadId", (foremanId = thread.id));
+    // Live workers keep a parent, so their stuck reports reach the new Foreman.
+    for (const threadId of holders) {
+      if (!threadId.startsWith("pending-")) await bb.sdk.threads.update({ threadId, parentThreadId: thread.id, parentNotifications: "stuck" }).catch(() => {});
+    }
+    bb.realtime.publish(CHANGED, {});
+    return thread.id;
+  }
+
+  /** Clears the Foreman's context; the board comes back through contributeInstructions. */
+  async function clearForeman(): Promise<string> {
+    const id = await ensureForeman();
+    const th = await bb.sdk.threads.get({ threadId: id });
+    if (th.status !== "idle" && th.status !== "error") throw new Error("The Foreman is busy; try again when it is idle.");
+    await bb.sdk.threads.clearContext({ threadId: id });
+    return id;
+  }
+  bb.agents.contributeInstructions(({ threadId }) => (threadId === foremanId ? foremanBrief || null : null));
+  bb.events.on("thread.idle", ({ thread }) => {
+    if (archiveLater.delete(thread.id)) void bb.sdk.threads.archive({ threadId: thread.id }).catch(() => {});
+    if (thread.id !== foremanId) return;
+    // Keep the Foreman small: clear it when idle and over 40% of its context window.
+    void bb.sdk.threads.context({ threadId: thread.id }).then(({ usage }) => {
+      if (usage && usage.usedTokens > 0.4 * usage.modelContextWindow) return clearForeman();
+    }).catch((e) => bb.log.warn(`foreman clear: ${e}`));
+  });
+
+  /** PR state from gh (copied from chief-of-staff v1 ghPr). */
+  async function ghPr(url: string): Promise<Partial<Output>> {
+    const r = await capture(["gh", "pr", "view", url, "--json", "state,isDraft,reviewDecision,statusCheckRollup"], homedir());
+    if (r.exitCode !== 0) throw new Error(r.out);
+    const check = z.object({ conclusion: z.string().nullish(), status: z.string().nullish(), state: z.string().nullish() });
+    const pr = z
+      .object({ state: z.string(), isDraft: z.boolean(), reviewDecision: z.string().nullish(), statusCheckRollup: z.array(check).nullish() })
+      .parse(JSON.parse(r.out.slice(r.out.indexOf("{"))));
+    const results = (pr.statusCheckRollup ?? []).map((c) => (c.conclusion || c.state || c.status || "").toUpperCase());
+    const checks = results.length === 0
+      ? "none"
+      : results.some((x) => ["FAILURE", "ERROR", "CANCELLED", "TIMED_OUT", "ACTION_REQUIRED", "STARTUP_FAILURE"].includes(x))
+        ? "failing"
+        : results.every((x) => ["SUCCESS", "NEUTRAL", "SKIPPED"].includes(x)) ? "passing" : "pending";
+    const status = pr.state === "MERGED" ? "merged" : pr.state === "CLOSED" ? "closed" : pr.isDraft ? "draft" : "open";
+    return { status, checks, review: pr.reviewDecision ? pr.reviewDecision.toLowerCase() : null };
+  }
+
+  async function commitStatus(repo: string, sha: string): Promise<Partial<Output> | null> {
+    const r = await capture(["git", "branch", "-r", "--contains", sha], repo);
+    if (r.exitCode !== 0) return null;
+    if (r.out.trim() !== "") return { status: "pushed" };
+    const remotes = await capture(["git", "remote"], repo);
+    return { status: remotes.out.trim() === "" ? "no remote" : "local" };
+  }
+
+  /** Reads pr and commit status from gh and git (each output at most every 10 min unless `only` names its ticket). */
+  const checkedAt = new Map<string, number>();
+  async function refreshOutputs(only?: string) {
+    for (const t of (await store.read()).tickets) {
+      if (t.state === "Done" || (only !== undefined && t.id !== only)) continue;
+      for (const [i, o] of t.outputs.entries()) {
+        const key = `${t.id}#${i}`;
+        if (o.final || (o.kind !== "pr" && o.kind !== "commit")) continue;
+        if (only === undefined && Date.now() - (checkedAt.get(key) ?? 0) < PR_TTL) continue;
+        checkedAt.set(key, Date.now());
+        const s = await (o.kind === "pr" ? ghPr(o.link) : commitStatus(t.repo, o.link)).catch((e) => (bb.log.warn(`output ${key}: ${e}`), null));
+        if (s === null || (s.status === o.status && s.checks === o.checks && s.review === o.review)) continue;
+        await store.ticket(t.id, (x) => {
+          const y = x.outputs[i];
+          if (y === undefined || y.final) return;
+          Object.assign(y, s);
+          y.final = isFinal(y);
+          settle(x, Date.now());
+        });
+      }
+    }
+  }
+
+  async function state(): Promise<FactoryState> {
+    const board = await store.read();
+    const ids = new Set(board.tickets.flatMap((t) => [t.claim?.threadId, t.builderThreadId].filter((x): x is string => !!x && !x.startsWith("pending-"))));
+    const threads: FactoryState["threads"] = {};
+    await Promise.all([...ids].map(async (threadId) => {
+      const th = await bb.sdk.threads.get({ threadId }).catch(() => null);
+      if (th) threads[threadId] = { status: th.archivedAt ? "archived" : th.status, title: th.title };
+    }));
+    const waits = Object.fromEntries(board.tickets.flatMap((t) => { const w = t.state === "Shipping" ? waitsOn(t) : null; return w ? [[t.id, w]] : []; }));
+    return { tickets: board.tickets, foremanThreadId: await getForeman(), leaseMs, threads, waits, limits: { wip: WIP_LIMIT, needs: NEEDS_LIMIT } };
+  }
+
+  {
+    const b = await store.read();
+    for (const t of b.tickets) prev.set(t.id, t.state);
+    holders = new Set(b.tickets.flatMap((t) => (t.claim ? [t.claim.threadId] : [])));
+    foremanBrief = briefOf(b);
+  }
+
+  bb.rpc.register(rpcContract, {
+    state,
+    dispatch: async ({ id }) => ({ threadId: await dispatch(id) }),
+    decide: async ({ id, index }) => ({ state: (await decideAndTell(id, index)).state }),
+    evidence_log: async ({ id, evidenceId }) => {
+      const e = (await store.read()).tickets.find((t) => t.id === id)?.evidence.find((x) => x.id === evidenceId);
+      if (e === undefined) throw new Error("No such evidence.");
+      const { storageRootPath } = await bb.sdk.threads.storageLocation({ threadId: e.threadId });
+      const file = await insideRoot(storageRootPath, e.logPath);
+      return { text: (await readFile(file, "utf8")).slice(-200_000) };
+    },
+    foreman_open: async () => ({ threadId: await ensureForeman() }),
+    mark: async ({ id, index }) => ({ state: await store.ticket(id, (t) => (markOutput(t, index, Date.now()), t.state)) }),
+  });
+
+  // Heartbeat: any event on a claim holder's thread renews its lease (written at most every 30s).
+  const lastBeat = new Map<string, number>();
+  bb.events.on("experimental_thread.events", ({ thread }) => {
+    if (!holders.has(thread.id) || Date.now() - (lastBeat.get(thread.id) ?? 0) < 30_000) return;
+    lastBeat.set(thread.id, Date.now());
+    void store.write((b) => void b.tickets.forEach((t) => heartbeat(t, thread.id, Date.now())));
+  });
+
+  // Stall ladder: nudge at one lease of silence, requeue at two, Needs human on the last attempt.
+  bb.background.service("stall-ladder", {
+    async start(signal) {
+      while (!signal.aborted) {
+        await ensureForeman().catch((e) => bb.log.warn(`foreman: ${e}`));
+        await refreshOutputs().catch((e) => bb.log.warn(`outputs: ${e}`));
+        void pump();
+        const now = Date.now();
+        for (const t of (await store.read()).tickets) {
+          const step = stallStep(t, now, leaseMs);
+          if (step === null || t.claim === null) continue;
+          const threadId = t.claim.threadId;
+          await store.ticket(t.id, (x) => {
+            if (x.claim?.threadId === threadId && stallStep(x, now, leaseMs) === step) applyStall(x, step, now);
+          });
+          if (step === "nudge") {
+            await say(threadId, `Factory nudge: you hold ${t.id} (${t.claim.station}) and have been quiet for ${ago(now - t.claim.heartbeatAt)}. Continue, or run "bb factory submit ${t.id}" or "bb factory needs ${t.id} ...".`);
+          } else if (!threadId.startsWith("pending-")) {
+            await bb.sdk.threads.stop({ threadId }).catch(() => {});
+          }
+        }
+        await new Promise<void>((resolve) => {
+          const timer = setTimeout(resolve, 30_000);
+          signal.addEventListener("abort", () => { clearTimeout(timer); resolve(); }, { once: true });
+        });
+      }
+    },
+  });
+
+  bb.cli.register({
+    name: "factory",
+    summary: "Software factory: tickets, stations, evidence gates and Needs human cards",
+    commands: [
+      { name: "list", summary: "List tickets", usage: "bb factory list [--json]" },
+      { name: "show", summary: "Show one ticket with its evidence", usage: "bb factory show <id> [--json]" },
+      { name: "add", summary: "Add a Ready ticket", usage: "bb factory add <title> --repo <path> [--jira <KEY>] [--body <text>]" },
+      { name: "dispatch", summary: "Claim the next station and start its worker", usage: "bb factory dispatch <id>" },
+      { name: "run", summary: "Run a command and record it as evidence", usage: "bb factory run <id> -- <command...>" },
+      { name: "submit", summary: "Pass the station gate", usage: `bb factory submit <id> --note <handoff> --headline "<Done|To do|Waiting on X|Failed>: <one sentence>" [--bullet <fact>]...(max 4)` },
+      { name: "reject", summary: "Verifier: send back as rework", usage: "bb factory reject <id> --note <why> [--headline <text> --bullet <fact>...]" },
+      { name: "needs", summary: "Raise a Needs human card", usage: `bb factory needs <id> --kind <${REASONS.join("|")}> --ask <text> --option "<label>:<state>"... --next <text> --headline "<Done|To do|Waiting on X|Failed>: <one sentence>" [--bullet <fact>]...(max 4)` },
+      { name: "output", summary: "Record what the ticket made", usage: `bb factory output <id> <${OUTPUT_KINDS.join("|")}> [<link>] [--reason <text>]` },
+      { name: "decide", summary: "Human: pick a Needs human option", usage: "bb factory decide <id> <option-number>" },
+      { name: "mark", summary: "Human: mark an output final", usage: "bb factory mark <id> <output-number>" },
+      { name: "foreman", summary: "Terminal only: show the Foreman or clear its context", usage: "bb factory foreman [--clear]" },
+    ],
+    async run(argv, ctx) {
+      const dash = argv.indexOf("--");
+      const head = dash === -1 ? argv : argv.slice(0, dash);
+      const json = head.includes("--json");
+      const [command, id, ...args] = head.filter((a) => a !== "--json");
+      const ok = (value: unknown, out: string) => ({ exitCode: 0, stdout: json ? JSON.stringify(value) : out });
+      const now = Date.now();
+      try {
+        switch (command) {
+          case undefined:
+          case "help":
+          case "--help":
+            return { exitCode: 0, stdout: usage };
+          case "list": {
+            const { tickets } = await store.read();
+            return ok(tickets, tickets.length ? tickets.map((t) => line(t, now)).join("\n") : "No tickets.");
+          }
+          case "show": {
+            const t = (await store.read()).tickets.find((x) => x.id === id?.toUpperCase());
+            if (t === undefined) return { exitCode: 1, stderr: `No ticket ${id}.` };
+            return ok(t, `${detail(t)}\n\nLog:\n${t.log.map((l) => `  ${new Date(l.at).toLocaleTimeString()} ${l.text}`).join("\n")}`);
+          }
+          case "add": {
+            const f = flags(args, ["repo", "jira", "body"]);
+            const title = [id ?? "", ...f.rest].join(" ").trim();
+            if (title === "" || f.one("repo") === "") break;
+            // The command runs in the bb server process, so a relative path would resolve against its cwd, not the caller's.
+            if (!isAbsolute(f.one("repo"))) throw new Error("--repo must be an absolute path.");
+            const repo = await realpath(f.one("repo"));
+            if (!(await stat(repo)).isDirectory()) throw new Error(`${repo} is not a directory.`);
+            const projectId = ctx.projectId ?? (await bb.sdk.projects.list({ includePersonal: true })).find((p) => p.kind === "personal")?.id;
+            if (projectId === undefined) throw new Error("No project for this ticket.");
+            const t = await store.write((b) => {
+              const t: Ticket = {
+                id: `F-${b.nextId++}`, title, body: f.one("body"), jira: f.one("jira") || null, repo, projectId, state: "Ready",
+                claim: null, builderThreadId: null, rework: false, attempts: 0, handoff: "", summary: null, evidence: [], needs: null, outputs: [],
+                log: [{ at: now, text: "added" }],
+              };
+              b.tickets.push(t);
+              return t;
+            });
+            return ok(t, `Added ${line(t, now)}`);
+          }
+          case "dispatch": {
+            if (!id) break;
+            const threadId = await dispatch(id);
+            return ok({ threadId }, `${id.toUpperCase()} dispatched to ${threadId}`);
+          }
+          case "run": {
+            const cmd = dash === -1 ? [] : argv.slice(dash + 1);
+            if (!id || cmd.length === 0) break;
+            const e = await runEvidence(id, cmd, ctx.threadId, ctx.signal);
+            return { exitCode: e.exitCode, stdout: json ? JSON.stringify(e) : `${e.tail}\n[factory] ${id.toUpperCase()} evidence ${e.id}: exit ${e.exitCode}, sha ${e.sha ?? "-"}, log ${e.logPath}` };
+          }
+          case "submit":
+          case "reject": {
+            if (!id) break;
+            const f = flags(args, ["note", "headline", "bullet"]);
+            const note = f.one("note");
+            // A summary is required on submit and optional on reject; it is checked before the ticket moves.
+            const summary = command === "submit" || f.one("headline") ? makeSummary(f.one("headline"), f.all("bullet"), now) : null;
+            const t = await store.ticket(id, (t) => {
+              if (command === "submit") submit(t, ctx.threadId, note, now);
+              else reject(t, ctx.threadId, note, now);
+              if (summary) t.summary = summary;
+              return structuredClone(t);
+            });
+            return ok(t, `${t.id} -> ${t.state}${t.rework ? " (rework for the builder)" : ""}. Your claim is released; you are done with ${t.id}.`);
+          }
+          case "needs": {
+            if (!id) break;
+            const f = flags(args, ["kind", "ask", "option", "next", "headline", "bullet"]);
+            const summary = makeSummary(f.one("headline"), f.all("bullet"), now);
+            const options: Option[] = f.all("option").map((raw) => {
+              const at = raw.lastIndexOf(":");
+              const to = raw.slice(at + 1).trim() as State;
+              if (at < 1 || !STATES.includes(to)) throw new Error(`Bad --option "${raw}"; use "<label>:<Ready|Build|Verify>".`);
+              return { label: raw.slice(0, at).trim(), to };
+            });
+            const t = await store.ticket(id, (t) => {
+              raiseNeeds(t, { kind: f.one("kind") as Reason, ask: f.one("ask"), options, next: f.one("next") }, now);
+              t.summary = summary;
+              return structuredClone(t);
+            });
+            return ok(t, `${t.id} is now in Needs human. Stop and wait; the human's answer arrives as a message.`);
+          }
+          case "output": {
+            const f = flags(args, ["reason"]);
+            const [kind, link = ""] = f.rest;
+            if (!id || !kind) break;
+            const o = await store.ticket(id, (t) => addOutput(t, ctx.threadId, kind, link, f.one("reason"), now));
+            await refreshOutputs(id.toUpperCase());
+            return ok(o, `${id.toUpperCase()} output ${o.kind} recorded (${o.status}${o.final ? ", final" : ", the plugin tracks it"}).`);
+          }
+          case "mark": {
+            const n = Number(args[0]);
+            if (!id || !Number.isInteger(n) || n < 1) break;
+            checkHuman("decide", ctx.threadId, await getForeman());
+            const t = await store.ticket(id, (t) => (markOutput(t, n - 1, now), structuredClone(t)));
+            return ok(t, `${t.id} output ${n} ${t.outputs[n - 1].status} -> ${t.state}`);
+          }
+          case "decide": {
+            const n = Number(args[0]);
+            if (!id || !Number.isInteger(n) || n < 1) break;
+            checkHuman("decide", ctx.threadId, await getForeman());
+            const t = await decideAndTell(id, n - 1);
+            return ok(t, `${t.id} -> ${t.state}`);
+          }
+          case "foreman": {
+            checkHuman("foreman", ctx.threadId, await getForeman());
+            if (id === "--clear") return ok({ threadId: await clearForeman() }, "Foreman context cleared. The board comes back at its next turn.");
+            const threadId = await ensureForeman();
+            return ok({ threadId }, `The Foreman is ${threadId}.`);
+          }
+        }
+        return { exitCode: 1, stderr: usage };
+      } catch (e) {
+        return { exitCode: 1, stderr: e instanceof Error ? e.message : String(e) };
+      }
+    },
+  });
+}

@@ -39,3 +39,4 @@ first, so the user is not interrupted.
 
 - If the user told you in this thread to ask them directly, do so.
 - Permission prompts stay as they are. This skill is for questions only.
+- Factory workers use `bb factory needs`, not this skill.

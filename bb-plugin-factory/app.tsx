@@ -1,0 +1,385 @@
+// Factory v2 page: a Board of tickets by state, and a Floor of pixel villagers at their stations.
+import { useCallback, useEffect, useState } from "react";
+import type { CSSProperties, ReactNode } from "react";
+import { definePluginApp, useBbNavigate, useRealtime, useRpc } from "@get-bb/plugin-sdk/app";
+import type { FactoryState, Output, rpcContract, Ticket } from "./server";
+import { Button } from "@/components/ui/button";
+import { Icon } from "@/components/ui/icon";
+import { cn } from "@/lib/utils";
+
+const COLUMNS = ["Ready", "Build", "Verify", "Needs human", "Shipping", "Done"] as const;
+
+function useFactory() {
+  const rpc = useRpc<typeof rpcContract>();
+  const [data, setData] = useState<FactoryState | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const report = useCallback((e: unknown) => setError(e instanceof Error ? e.message : String(e)), []);
+  const refetch = useCallback(() => {
+    rpc.call("state").then((s) => { setData(s); setError(null); }, report);
+  }, [rpc, report]);
+  useEffect(() => {
+    refetch();
+    const timer = setInterval(refetch, 15_000); // keeps lease ages and villager states current
+    return () => clearInterval(timer);
+  }, [refetch]);
+  useRealtime("factory-changed", refetch);
+  return { rpc, data, error, report, refetch };
+}
+
+type Villager = "working" | "idle" | "stuck" | "waiting";
+
+function villagerState(t: Ticket, s: FactoryState, now: number): Villager | null {
+  if (t.claim === null) return null;
+  if (t.state === "Needs human") return "waiting";
+  const status = s.threads[t.claim.threadId]?.status;
+  if (status === "error" || t.claim.nudgedAt !== null || now - t.claim.heartbeatAt >= s.leaseMs) return "stuck";
+  return status === "idle" || status === "archived" ? "idle" : "working";
+}
+
+const ago = (ms: number) => (ms < 90_000 ? `${Math.max(0, Math.round(ms / 1000))}s` : ms < 5_400_000 ? `${Math.round(ms / 60_000)}m` : `${Math.round(ms / 3_600_000)}h`);
+// Board look copied from the v1 chief-of-staff board (BOARD_CSS in bb-plugin-chief-of-staff/app.tsx).
+// Glow only in dark mode, where it stays readable; cos-pulse glows in both themes.
+const BOARD_CSS = `
+.cos-board {
+  --cos-c-needs: var(--cos-needs, var(--attention, var(--warning)));
+  --cos-c-running: var(--cos-running, var(--primary));
+  --cos-c-idle: var(--cos-idle, var(--pr-merged, var(--muted-foreground)));
+  --cos-c-ok: var(--cos-ok, var(--success));
+  --cos-c-bad: var(--cos-bad, var(--destructive-text));
+  --cos-c-pr: var(--cos-pr, var(--pr-merged, var(--primary)));
+}
+.cos-board .cos-tag { border: 1px solid currentColor; border-radius: 4px; padding: 0 5px; }
+.dark .cos-board .cos-glow { text-shadow: 0 0 8px color-mix(in srgb, currentColor 75%, transparent); }
+.dark .cos-board .cos-tag { text-shadow: 0 0 6px currentColor; box-shadow: 0 0 6px color-mix(in srgb, currentColor 35%, transparent); }
+.cos-board .cos-sec { font-size: 10px; font-weight: 800; letter-spacing: .12em; text-transform: uppercase; color: var(--muted-foreground); }
+@keyframes cos-pulse {
+  0%, 100% { box-shadow: 0 0 0 0 transparent; }
+  50% { box-shadow: 0 0 20px 3px color-mix(in srgb, var(--cos-ac) 70%, transparent); }
+}
+.cos-board .cos-card.cos-pulse { border-color: var(--cos-ac); animation: cos-pulse 1.2s ease-in-out infinite; }
+@media (prefers-reduced-motion: reduce) {
+  .cos-board .cos-card.cos-pulse { animation: none; box-shadow: 0 0 16px 2px color-mix(in srgb, var(--cos-ac) 60%, transparent); }
+}
+.dark .cos-board .cos-card { box-shadow: 0 0 14px -4px color-mix(in srgb, var(--cos-ac) 55%, transparent); }
+`;
+
+type Tone = "needs" | "running" | "idle" | "ok" | "bad" | "pr";
+const TONE: Record<(typeof COLUMNS)[number], Tone> = { Ready: "idle", Build: "running", Verify: "running", "Needs human": "needs", Shipping: "pr", Done: "ok" };
+const accent = (tone: Tone) => ({ "--cos-ac": `var(--cos-c-${tone})` }) as CSSProperties;
+
+function Chip({ children, className }: { children: ReactNode; className?: string }) {
+  return <span className={cn("rounded px-1.5 py-0.5 text-[10px] font-medium", className)}>{children}</span>;
+}
+
+function EvidenceRow({ t, e }: { t: Ticket; e: Ticket["evidence"][number] }) {
+  const rpc = useRpc<typeof rpcContract>();
+  const [log, setLog] = useState<string | null>(null);
+  const pass = e.exitCode === 0;
+  return (
+    <li>
+      <button
+        type="button"
+        className="flex w-full items-center gap-1.5 rounded px-1 text-left text-[11px] hover:bg-state-hover"
+        onClick={() => (log === null ? rpc.call("evidence_log", { id: t.id, evidenceId: e.id }).then((r) => setLog(r.text), (x) => setLog(String(x))) : setLog(null))}
+        title={`log sha256 ${e.logHash.slice(0, 12)} · sha ${e.sha ?? "-"}`}
+      >
+        <Icon name={pass ? "CircleCheck" : "CircleX"} className={cn("size-3 shrink-0", pass ? "text-green-500" : "text-destructive")} />
+        <span className="shrink-0 text-muted-foreground">{e.station}</span>
+        <code className="min-w-0 flex-1 truncate">{e.command}</code>
+        <span className="shrink-0 text-muted-foreground">exit {e.exitCode}</span>
+      </button>
+      {log === null ? null : <pre className="mt-1 max-h-48 overflow-auto rounded bg-muted p-2 text-[10px] leading-tight">{log.slice(-6000)}</pre>}
+    </li>
+  );
+}
+
+/** One line for all evidence: the latest run per station decides pass or fail. */
+function evidenceLine(t: Ticket): string {
+  const stations = [...new Set(t.evidence.map((e) => e.station))];
+  const pass = stations.every((st) => t.evidence.filter((e) => e.station === st).at(-1)!.exitCode === 0);
+  return `${pass ? "✓ tests pass" : "✗ tests fail"} (${stations.join(", ")})`;
+}
+
+const PR = /^https:\/\/github\.com\/([^/]+\/[^/]+)\/pull\/(\d+)$/;
+
+/** One chip per output; a PR shows repo #n, state, CI and review from gh. */
+function OutputChip({ o }: { o: Output }) {
+  const m = o.kind === "pr" ? PR.exec(o.link) : null;
+  const bad = o.checks === "failing" || o.review === "changes_requested";
+  const label = m
+    ? [`${m[1].split("/")[1]} #${m[2]}`, o.status, o.checks && o.checks !== "none" ? `CI ${o.checks === "passing" ? "✓" : o.checks === "failing" ? "✗" : "…"}` : null, o.review ? o.review.replace("_", " ") : null].filter(Boolean).join(" · ")
+    : o.kind === "none" ? `none: ${o.reason ?? ""}` : `${o.kind} · ${o.kind === "commit" ? o.link.slice(0, 7) : o.link.split("/").at(-1)} · ${o.status}`;
+  const cls = cn("inline-block max-w-full truncate rounded px-1.5 py-0.5 align-middle text-[10px] font-medium", bad ? "bg-destructive/15 text-destructive" : o.final ? "bg-green-600/15 text-green-700 dark:text-green-400" : "bg-secondary");
+  return m || /^https?:\/\//.test(o.link)
+    ? <a href={o.link} target="_blank" rel="noreferrer" className={cls} title={o.link} onClick={(e) => e.stopPropagation()}>{label}</a>
+    : <span className={cls} title={o.link || o.reason}>{label}</span>;
+}
+
+/** The worker's headline; else one derived from state (old tickets, live claims, stall cards). No thread ids. */
+function headline(t: Ticket, s: FactoryState): string {
+  if (t.claim && (t.state === "Build" || t.state === "Verify")) return `Working: ${t.claim.station === "build" ? "building" : "verifying"} ${t.title}`;
+  if (t.summary) return t.summary.headline;
+  if (t.needs) return `Waiting on user: ${t.needs.ask}`;
+  if (t.state === "Ready") return t.rework ? `Waiting on builder: rework ${t.title}` : `Waiting on a free slot: ${t.title}`;
+  if (t.state === "Verify") return `Waiting on verifier: ${t.title}`;
+  if (t.state === "Shipping") return `Waiting on ${s.waits[t.id] === "Byron" ? "user" : "others"}: ship ${t.title}`;
+  return `${t.state}: ${t.title}`;
+}
+
+function TicketCard({ t, s, now, act }: { t: Ticket; s: FactoryState; now: number; act: Actions }) {
+  const navigate = useBbNavigate();
+  const [open, setOpen] = useState(t.state === "Needs human");
+  const [showEvidence, setShowEvidence] = useState(false);
+  const [showHandoff, setShowHandoff] = useState(false);
+  const canDispatch = (t.state === "Ready" || t.state === "Verify") && t.claim === null;
+  const live = t.state === "Needs human" || ((t.state === "Build" || t.state === "Verify") && t.claim !== null);
+  return (
+    <div
+      className={cn("cos-card flex min-w-0 shrink-0 flex-col gap-2 rounded-lg border border-l-[3px] border-border bg-card p-4 text-xs hover:border-ring", live && "cos-pulse")}
+      style={{ borderLeftColor: "var(--cos-ac)" }}
+    >
+      <button type="button" aria-expanded={open} onClick={() => setOpen(!open)} className="flex min-w-0 flex-col gap-1 text-left">
+        <span className="flex w-full min-w-0 items-center gap-1.5">
+          <span className="shrink-0 font-mono text-[11px] font-semibold text-muted-foreground">{t.id}</span>
+          <span className="cos-glow min-w-0 flex-1 truncate text-sm font-semibold" style={{ color: "var(--cos-ac)" }}>{t.title}</span>
+          {t.jira ? <Chip className="shrink-0 bg-secondary">{t.jira}</Chip> : null}
+        </span>
+        <span className="w-full truncate font-semibold leading-snug text-foreground">{headline(t, s)}</span>
+      </button>
+      {t.outputs.length ? <div className="flex min-w-0 flex-wrap gap-1">{t.outputs.map((o, i) => <OutputChip key={i} o={o} />)}</div> : null}
+      {open ? (
+        <div className="flex min-w-0 flex-col gap-2 border-t border-border pt-2">
+          {t.summary?.bullets.length ? (
+            <ul className="ml-4 list-disc space-y-0.5 leading-relaxed text-muted-foreground marker:text-muted-foreground/60">
+              {t.summary.bullets.map((b, i) => <li key={i}>{b}</li>)}
+            </ul>
+          ) : null}
+          {t.needs ? (
+            <div className="flex flex-col gap-1.5">
+              <div className="cos-sec">I need you to answer</div>
+              <div className="font-semibold leading-snug text-foreground">{t.needs.ask}</div>
+              {t.needs.options.map((o, i) => (
+                <Button key={i} size="sm" variant="outline" className="h-auto justify-between gap-2 py-1 text-left" onClick={() => act.decide(t.id, i)}>
+                  <span className="min-w-0 whitespace-normal">{o.label}</span>
+                  <span className="shrink-0 text-muted-foreground">→ {o.to}</span>
+                </Button>
+              ))}
+              <div className="text-[11px] text-muted-foreground">Next: {t.needs.next} · {ago(now - t.needs.at)} ago</div>
+            </div>
+          ) : null}
+          {t.evidence.length ? (
+            <div>
+              <button type="button" aria-expanded={showEvidence} onClick={() => setShowEvidence(!showEvidence)} className="text-[11px] font-medium hover:underline" style={{ color: evidenceLine(t).startsWith("✓") ? "var(--cos-c-ok)" : "var(--cos-c-bad)" }}>
+                {evidenceLine(t)}
+              </button>
+              {showEvidence ? <ul className="mt-1 space-y-0.5">{t.evidence.map((e) => <EvidenceRow key={e.id} t={t} e={e} />)}</ul> : null}
+            </div>
+          ) : null}
+          {t.outputs.map((o, i) => (o.final ? null : (
+            <Button key={i} size="sm" variant="outline" className="w-full" onClick={() => act.mark(t.id, i)}>
+              Mark {o.kind} {o.kind === "pr" ? "applied" : o.kind === "jira" ? "posted" : "done"}
+            </Button>
+          )))}
+          {t.handoff ? (
+            <div>
+              <button type="button" aria-expanded={showHandoff} onClick={() => setShowHandoff(!showHandoff)} className="cos-sec hover:underline">
+                {showHandoff ? "▾" : "▸"} Handoff details
+              </button>
+              {showHandoff ? <div className="mt-1 whitespace-pre-wrap break-words text-[11px] leading-relaxed text-muted-foreground">{t.handoff}</div> : null}
+            </div>
+          ) : null}
+          <div className="flex flex-wrap gap-1.5">
+            {t.claim && !t.claim.threadId.startsWith("pending-") ? (
+              <Button size="sm" variant="ghost" className="h-auto px-1 py-0.5 text-[11px]" onClick={() => navigate.toThread(t.claim!.threadId)}>
+                <Icon name="UserRound" className="size-3" /> Open worker
+              </Button>
+            ) : null}
+            {canDispatch ? (
+              <Button size="sm" variant="secondary" className="w-full" onClick={() => act.dispatch(t.id)}>
+                <Icon name="Play" className="size-3.5" />
+                {t.state === "Ready" ? (t.rework ? "Send back to builder now" : "Start builder now") : "Start verifier now"}
+              </Button>
+            ) : null}
+          </div>
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+// Columns keep a readable width; a narrow screen scrolls sideways instead of squeezing six columns.
+function BoardView({ s, now, act }: { s: FactoryState; now: number; act: Actions }) {
+  return (
+    <div className="cos-board -mx-4 flex snap-x snap-mandatory items-start gap-3 overflow-x-auto px-4 pb-2 md:mx-0 md:px-0">
+      <style>{BOARD_CSS}</style>
+      {COLUMNS.map((col) => {
+        const items = s.tickets.filter((t) => t.state === col);
+        const count = col === "Needs human" ? `${items.length}/${s.limits.needs}` : String(items.length);
+        return (
+          <section key={col} aria-label={col} style={accent(TONE[col])} className={cn("flex shrink-0 snap-start flex-col gap-2 rounded-lg bg-muted/40 p-2", items.length === 0 ? "w-11 min-w-11" : "w-[280px] min-w-[280px] flex-1")}>
+            <h2 className={cn("cos-glow flex items-center px-1 text-[11px] font-bold uppercase tracking-wider", items.length === 0 ? "flex-col gap-2" : "justify-between")} style={{ color: "var(--cos-ac)" }}>
+              <span className={items.length === 0 ? "[writing-mode:vertical-rl]" : undefined}>{col}</span>
+              <span className="rounded-full bg-muted px-1.5 text-muted-foreground">{count}</span>
+            </h2>
+            {items.map((t) => <TicketCard key={t.id} t={t} s={s} now={now} act={act} />)}
+          </section>
+        );
+      })}
+    </div>
+  );
+}
+
+// 8x12 pixel villager: h hair, s skin, e eye, b body (state color), l legs.
+const SPRITE = ["..hhhh..", ".hhhhhh.", ".ssssss.", ".sesses.", ".ssssss.", "..bbbb..", ".bbbbbb.", "sbbbbbbs", "sbbbbbbs", "..bbbb..", "..l..l..", ".ll..ll."];
+const WAVE = ["..hhhh..", ".hhhhhh.", ".ssssss.", ".sesses.", ".ssssss.", "..bbbb.s", ".bbbbbbs", "sbbbbbb.", "sbbbbbb.", "..bbbb..", "..l..l..", ".ll..ll."];
+const BODY: Record<Villager, string> = { working: "#3fb950", idle: "#8b949e", stuck: "#f85149", waiting: "#e3b341" };
+const BADGE: Record<Villager, string> = { working: "Code", idle: "Coffee", stuck: "AlertTriangle", waiting: "MessageQuestion" };
+
+function Sprite({ state }: { state: Villager }) {
+  const rows = state === "waiting" ? WAVE : SPRITE;
+  const color: Record<string, string> = { h: "#5b3a1e", s: "#f1c27d", e: "#1f2328", b: BODY[state], l: "#30363d" };
+  return (
+    <svg viewBox="0 0 8 12" width={32} height={48} shapeRendering="crispEdges" aria-hidden>
+      {rows.flatMap((row, y) => [...row].map((c, x) => (c === "." ? null : <rect key={`${x}-${y}`} x={x} y={y} width={1} height={1} fill={color[c]} />)))}
+    </svg>
+  );
+}
+
+const ZONES = [
+  { state: "Ready", label: "Queue", icon: "ListTodo" },
+  { state: "Build", label: "Build bench", icon: "Code" },
+  { state: "Verify", label: "Verify desk", icon: "CircleCheck" },
+  { state: "Needs human", label: "Needs human", icon: "MessageQuestion" },
+  { state: "Shipping", label: "Shipping dock", icon: "Truck" },
+  { state: "Done", label: "Done shelf", icon: "Archive" },
+] as const;
+
+function FloorView({ s, now }: { s: FactoryState; now: number }) {
+  const navigate = useBbNavigate();
+  return (
+    <div className="factory-floor rounded-lg border border-border p-3">
+      <style>{`
+        .factory-floor { background-image: linear-gradient(var(--border) 1px, transparent 1px), linear-gradient(90deg, var(--border) 1px, transparent 1px); background-size: 16px 16px; }
+        @keyframes fv-bob { 0%,100% { transform: translateY(0) } 50% { transform: translateY(-3px) } }
+        @keyframes fv-shake { 0%,100% { transform: translateX(0) } 25% { transform: translateX(-2px) } 75% { transform: translateX(2px) } }
+        @keyframes fv-pulse { 0%,100% { opacity: 1 } 50% { opacity: .55 } }
+        .fv-working { animation: fv-bob .6s steps(2) infinite }
+        .fv-stuck { animation: fv-shake .4s steps(2) infinite }
+        .fv-waiting { animation: fv-pulse 1.2s ease-in-out infinite }
+        .fv-idle { opacity: .55 }
+      `}</style>
+      <div className="grid grid-cols-2 gap-3 md:grid-cols-6">
+        {ZONES.map((z) => {
+          const here = s.tickets.filter((t) => t.state === z.state);
+          return (
+            <div key={z.state} className={cn("flex min-h-56 flex-col rounded-md border-2 border-dashed bg-background/80 p-2", z.state === "Needs human" ? "border-amber-500/70" : "border-border")}>
+              <div className="flex items-center gap-1.5 text-xs font-semibold text-muted-foreground">
+                <Icon name={z.icon} className="size-3.5" />
+                {z.label}
+              </div>
+              <div className="mt-2 flex flex-1 flex-wrap content-end items-end gap-3">
+                {here.map((t) => {
+                  const v = villagerState(t, s, now);
+                  if (v === null) {
+                    return (
+                      <div key={t.id} title={`${t.id}: ${t.title}`} className={cn("flex size-10 items-center justify-center rounded-sm border-2 font-mono text-[10px] font-bold", t.state === "Done" || t.state === "Shipping" ? "border-green-600 bg-green-600/15" : "border-amber-700 bg-amber-700/15")}>
+                        {t.id}
+                      </div>
+                    );
+                  }
+                  const threadId = t.claim!.threadId;
+                  return (
+                    <button
+                      key={t.id}
+                      type="button"
+                      onClick={() => !threadId.startsWith("pending-") && navigate.toThread(threadId)}
+                      title={`${t.id} · ${t.claim!.station} · ${v} · quiet ${ago(now - t.claim!.heartbeatAt)}\n${t.log.at(-1)?.text ?? ""}`}
+                      className="flex flex-col items-center"
+                    >
+                      <span className={cn("mb-0.5 rounded-full p-0.5", v === "stuck" ? "bg-destructive text-white" : v === "waiting" ? "bg-amber-400 text-black" : "bg-muted text-muted-foreground")}>
+                        <Icon name={BADGE[v]} className="size-3" />
+                      </span>
+                      <span className={`fv-${v}`}><Sprite state={v} /></span>
+                      <span className="mt-0.5 font-mono text-[10px] font-semibold">{t.id}</span>
+                      <span className="text-[9px] text-muted-foreground">{v}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          );
+        })}
+      </div>
+      <div className="mt-3 flex flex-wrap gap-3 text-[11px] text-muted-foreground">
+        {(Object.keys(BODY) as Villager[]).map((v) => (
+          <span key={v} className="flex items-center gap-1"><span className="inline-block size-2.5" style={{ background: BODY[v] }} />{v}</span>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+type Actions = { dispatch: (id: string) => void; decide: (id: string, i: number) => void; mark: (id: string, i: number) => void };
+
+function FactoryPage() {
+  const { rpc, data, error, report, refetch } = useFactory();
+  const navigate = useBbNavigate();
+  const [tab, setTab] = useState<"board" | "floor">("board");
+  const now = Date.now();
+  const act: Actions = {
+    dispatch: (id) => void rpc.call("dispatch", { id }).then(refetch, report),
+    decide: (id, index) => void rpc.call("decide", { id, index }).then(refetch, report),
+    mark: (id, index) => void rpc.call("mark", { id, index }).then(refetch, report),
+  };
+  return (
+    <div className="h-full min-h-0 flex-1 overflow-y-auto">
+      <div className="mx-auto box-border w-full max-w-[1800px] px-4 pb-4 pt-3 md:px-5 md:pt-4">
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="flex rounded-md border border-border p-0.5">
+            {(["board", "floor"] as const).map((k) => (
+              <button key={k} type="button" onClick={() => setTab(k)} className={cn("rounded px-3 py-1 text-sm capitalize", tab === k ? "bg-secondary font-medium" : "text-muted-foreground")}>
+                {k}
+              </button>
+            ))}
+          </div>
+          <span className="text-xs text-muted-foreground">Lease {data ? Math.round(data.leaseMs / 60_000) : "–"} min · WIP {data?.limits.wip ?? "–"} · tickets move only through <code>bb factory</code> gates</span>
+          <Button size="sm" variant="outline" className="ml-auto" onClick={() => rpc.call("foreman_open").then((r) => navigate.toThread(r.threadId), report)}>
+            <Icon name="MessageSquare" className="size-3.5" />
+            {data?.foremanThreadId ? "Open Foreman" : "Start Foreman"}
+          </Button>
+        </div>
+        {error === null ? null : <p role="alert" className="mt-3 text-sm text-destructive">{error}</p>}
+        <div className="mt-3">
+          {data === null ? (
+            <p className="rounded-lg border border-dashed border-border px-4 py-6 text-center text-sm text-muted-foreground">Loading…</p>
+          ) : data.tickets.length === 0 ? (
+            <p className="rounded-lg border border-dashed border-border px-4 py-6 text-center text-sm text-muted-foreground">
+              No tickets. Ask the Foreman, or run <code>bb factory add "Title" --repo &lt;path&gt;</code>.
+            </p>
+          ) : tab === "board" ? (
+            <BoardView s={data} now={now} act={act} />
+          ) : (
+            <FloorView s={data} now={now} />
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function useNeedsBadge() {
+  const { data } = useFactory();
+  const n = data?.tickets.filter((t) => t.state === "Needs human").length ?? 0;
+  return n === 0 ? null : { count: n, tone: "warning" as const, label: `${n} ticket${n === 1 ? "" : "s"} need you` };
+}
+
+export default definePluginApp((app) => {
+  app.slots.navPanel({
+    id: "factory",
+    title: "Factory",
+    icon: "Layers",
+    path: "board",
+    component: FactoryPage,
+    experimental_useBadge: useNeedsBadge,
+  });
+});

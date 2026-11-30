@@ -1116,6 +1116,7 @@ export default async function plugin(bb: BbPluginApi) {
             if (ctx.threadId === undefined) return fail("Run ask from inside a bb thread.");
             if (ctx.threadId === cos) return fail("You are the chief of staff; ask the user.");
             const caller = await bb.sdk.threads.get({ threadId: ctx.threadId });
+            if (caller.originPluginId === "factory") return fail("Factory threads do not ask the chief of staff. Raise a card: bb factory needs <id> ...");
             // Adopt only root threads: re-parenting a subagent would cut off its real parent.
             if (caller.parentThreadId === null) {
               await bb.sdk.threads.update({

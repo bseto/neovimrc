@@ -1,0 +1,207 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { mkdtemp, mkdir, symlink, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { addOutput, applyStall, checkHuman, claim, decide, insideRoot, makeSummary, markOutput, nextDispatches, raiseNeeds, reject, serialStore, settle, stallStep, submit, waitsOn, type Board, type Ticket } from "./factory.ts";
+
+const ticket = (): Ticket => ({
+  id: "F-1", title: "t", body: "", jira: null, repo: "/r", projectId: "p", state: "Ready", claim: null,
+  builderThreadId: null, rework: false, attempts: 0, handoff: "", summary: null, evidence: [], needs: null, outputs: [], log: [],
+});
+const run = (t: Ticket, threadId: string, exitCode: number, at: number) =>
+  t.evidence.push({ id: `e${t.evidence.length + 1}`, threadId, station: t.claim!.station, command: "npm test", exitCode, sha: null, logPath: "", logHash: "", tail: "", at });
+
+test("leaving Build needs this thread's passing run and a handoff note", () => {
+  const t = ticket();
+  claim(t, "b", 1);
+  assert.throws(() => submit(t, "b", "note", 2), /no passing evidence/);
+  run(t, "b", 1, 2);
+  assert.throws(() => submit(t, "b", "note", 3), /no passing evidence/);
+  run(t, "x", 0, 3); // another thread's run does not count
+  assert.throws(() => submit(t, "b", "note", 3), /no passing evidence/);
+  run(t, "b", 0, 4);
+  assert.throws(() => submit(t, "x", "note", 5), /only the thread that holds/);
+  assert.throws(() => submit(t, "b", " ", 5), /handoff/);
+  assert.equal(submit(t, "b", "done, see tests", 5), "Verify");
+  assert.equal(t.builderThreadId, "b");
+});
+
+test("Done needs a passing run from a thread that is not the builder", () => {
+  const t = ticket();
+  claim(t, "b", 1);
+  run(t, "b", 0, 2);
+  submit(t, "b", "n", 3);
+  assert.throws(() => claim(t, "b", 4), /cannot verify its own work/);
+  claim(t, "v", 4);
+  assert.throws(() => submit(t, "v", "", 5), /no passing evidence/); // the builder's run is not the verifier's
+  run(t, "v", 0, 6);
+  assert.throws(() => submit(t, "v", "", 7), /at least one output/);
+  addOutput(t, "v", "none", "", "no change needed", 7);
+  assert.equal(submit(t, "v", "", 7), "Done");
+});
+
+/** A ticket in Verify, claimed by verifier "v" with a passing run. */
+const verifying = () => {
+  const t = ticket();
+  claim(t, "b", 1);
+  run(t, "b", 0, 2);
+  submit(t, "b", "n", 3);
+  claim(t, "v", 4);
+  run(t, "v", 0, 5);
+  return t;
+};
+
+test("output gate: valid kinds only, none needs a reason, pr needs a PR URL, only the holder records", () => {
+  const t = verifying();
+  assert.throws(() => addOutput(t, "v", "zip", "x", "", 6), /kind/);
+  assert.throws(() => addOutput(t, "v", "none", "", " ", 6), /reason/);
+  assert.throws(() => addOutput(t, "v", "pr", "https://example.com/x", "", 6), /pull/);
+  assert.throws(() => addOutput(t, "x", "report", "/r.md", "", 6), /only the thread/);
+  assert.equal(addOutput(t, "v", "report", "/r.md", "", 6).final, true);
+  assert.equal(addOutput(t, "v", "commit", "abc123", "", 6).final, false);
+});
+
+test("non-final outputs go to Shipping; Shipping moves to Done when all are final", () => {
+  const t = verifying();
+  const pr = addOutput(t, "v", "pr", "https://github.com/StackAdapt/infra/pull/1", "", 6);
+  assert.equal(submit(t, "v", "", 7), "Shipping");
+  assert.equal(waitsOn(t), "others"); // open PR, no approval yet
+  pr.status = "merged";
+  assert.equal(waitsOn(t), "Byron"); // an infra PR must be applied
+  assert.equal(settle(t, 8), false);
+  markOutput(t, 0, 9);
+  assert.equal(pr.status, "applied");
+  assert.equal(t.state, "Done");
+  const code = verifying();
+  const o = addOutput(code, "v", "pr", "https://github.com/StackAdapt/valhalla/pull/2", "", 6);
+  submit(code, "v", "", 7);
+  o.status = "merged";
+  o.final = true;
+  assert.equal(settle(code, 8), true);
+  assert.equal(code.state, "Done");
+});
+
+test("auto-dispatch: free Verify always; Ready up to WIP 2, rework first; none while 5 cards wait", () => {
+  const mk = (id: string, state: Ticket["state"], extra: Partial<Ticket> = {}): Ticket => ({ ...ticket(), id, repo: `/r/${id}`, state, ...extra }); // one repo each: tests WIP only
+  const b: Board = { nextId: 9, tickets: [mk("F-1", "Ready"), mk("F-2", "Ready", { rework: true }), mk("F-3", "Verify"), mk("F-4", "Ready")] };
+  assert.deepEqual(nextDispatches(b), ["F-3", "F-2"]); // F-3 uses one of the 2 WIP slots
+  b.tickets.push(mk("F-5", "Build", { claim: { station: "build", threadId: "x", since: 0, heartbeatAt: 0, nudgedAt: null } }));
+  assert.deepEqual(nextDispatches(b), ["F-3"]);
+  b.tickets = [mk("F-1", "Ready"), ...["a", "b", "c", "d", "e"].map((x) => mk(x, "Needs human"))];
+  assert.deepEqual(nextDispatches(b), []);
+  b.tickets.pop();
+  assert.deepEqual(nextDispatches(b), ["F-1"]);
+});
+
+test("reject sends rework back to the old builder only", () => {
+  const t = ticket();
+  claim(t, "b", 1);
+  run(t, "b", 0, 2);
+  submit(t, "b", "n", 3);
+  claim(t, "v", 4);
+  reject(t, "v", "edge case fails", 5);
+  assert.equal(t.state, "Ready");
+  assert.throws(() => claim(t, "other", 6), /rework/);
+  claim(t, "b", 6);
+  assert.equal(t.state, "Build");
+});
+
+test("claims are compare-and-set, even when two land at once", async () => {
+  const data = new Map<string, unknown>();
+  const kv = {
+    get: async <T,>(k: string) => { await new Promise((r) => setTimeout(r, 5)); return structuredClone(data.get(k)) as T | undefined; },
+    set: async (k: string, v: unknown) => { await new Promise((r) => setTimeout(r, 5)); data.set(k, structuredClone(v)); },
+  };
+  const store = serialStore(kv, () => {});
+  await store.write((b) => void b.tickets.push(ticket()));
+  const results = await Promise.allSettled(["a", "b", "c"].map((id) => store.ticket("F-1", (t) => claim(t, id, 1))));
+  assert.deepEqual(results.map((r) => r.status).sort(), ["fulfilled", "rejected", "rejected"]);
+  const board = await store.read();
+  assert.equal(board.tickets[0].log.length, 1);
+});
+
+test("stall ladder: nudge, then requeue, then Needs human", () => {
+  const t = ticket();
+  const lease = 10;
+  claim(t, "b", 0);
+  assert.equal(stallStep(t, 9, lease), null);
+  assert.equal(stallStep(t, 10, lease), "nudge");
+  applyStall(t, "nudge", 10);
+  assert.equal(stallStep(t, 15, lease), null);
+  assert.equal(stallStep(t, 20, lease), "requeue");
+  applyStall(t, "requeue", 20);
+  assert.equal(t.state, "Ready");
+  assert.equal(t.claim, null);
+  claim(t, "b2", 30);
+  applyStall(t, stallStep(t, 50, lease)!, 50);
+  assert.equal(t.attempts, 2);
+  claim(t, "b3", 60);
+  assert.equal(stallStep(t, 80, lease), "needs-human");
+  applyStall(t, "needs-human", 80);
+  assert.equal(t.state, "Needs human");
+  assert.equal(t.needs?.kind, "stuck");
+  decide(t, 0, 90);
+  assert.equal(t.state, "Ready");
+  assert.equal(t.attempts, 0);
+});
+
+test("Needs human: answer resumes the claim; options cannot jump to Done", () => {
+  const t = ticket();
+  claim(t, "b", 0);
+  assert.throws(() => raiseNeeds(t, { kind: "decide", ask: "a", next: "n", options: [{ label: "x", to: "Done" }] }, 1), /target/);
+  raiseNeeds(t, { kind: "decide", ask: "Which API?", next: "Builder continues", options: [{ label: "v2", to: "Build" }, { label: "Drop", to: "Ready" }] }, 1);
+  assert.equal(stallStep(t, 1e9, 10), null); // a paused ticket never stalls
+  decide(t, 0, 2);
+  assert.equal(t.state, "Build");
+  assert.equal(t.claim?.threadId, "b");
+});
+
+test("a worker cannot make itself Foreman, so it cannot decide", () => {
+  let foreman: string | null = "f";
+  const takeForeman = (caller: string | undefined) => { checkHuman("foreman", caller, foreman); foreman = caller ?? foreman; };
+  assert.throws(() => takeForeman("w"), /only a terminal/);
+  assert.equal(foreman, "f");
+  assert.throws(() => checkHuman("decide", "w", foreman), /Only the human/);
+  assert.throws(() => checkHuman("foreman", "f", foreman), /only a terminal/); // not even the Foreman can --clear or move itself
+  checkHuman("decide", "f", foreman);
+  checkHuman("decide", undefined, foreman);
+  checkHuman("foreman", undefined, foreman);
+});
+
+test("insideRoot refuses paths and symlinks that escape the root", async () => {
+  const base = await mkdtemp(join(tmpdir(), "factory-"));
+  const root = join(base, "root");
+  await mkdir(root);
+  await writeFile(join(root, "ok.log"), "x");
+  await writeFile(join(base, "secret"), "x");
+  await symlink(join(base, "secret"), join(root, "link.log"));
+  assert.ok((await insideRoot(root, join(root, "ok.log"))).endsWith("ok.log"));
+  await assert.rejects(insideRoot(root, join(root, "..", "secret")), /outside/);
+  await assert.rejects(insideRoot(root, join(root, "link.log")), /outside/);
+  await assert.rejects(insideRoot(root, `${root}-evil/x`), /ENOENT|outside/);
+});
+
+test("human summary: kind prefix, at most 4 bullets, short lines, no thread ids", () => {
+  const s = makeSummary("Done: Add slugify(text)", ["- 3 tests pass (thread:thr_ab12cd).", "Commit is local."], 1);
+  assert.deepEqual(s, { headline: "Done: Add slugify(text)", bullets: ["3 tests pass.", "Commit is local."], at: 1 });
+  assert.equal(makeSummary("Waiting on user: pick A or B", [], 1).headline, "Waiting on user: pick A or B");
+  assert.throws(() => makeSummary("Added slugify", [], 1), /must start with/);
+  assert.throws(() => makeSummary("", [], 1), /must start with/);
+  assert.throws(() => makeSummary("Done: x", ["a", "b", "c", "d", "e"], 1), /At most 4/);
+  assert.throws(() => makeSummary("Done: x", ["y".repeat(101)], 1), /too long/);
+  const t = ticket();
+  t.summary = s;
+  raiseNeeds(t, { kind: "decide", ask: "a?", options: [{ label: "go", to: "Ready" }], next: "n" }, 2);
+  assert.equal(t.summary, null); // a stale summary never sits on a new state
+});
+
+test("auto-dispatch: at most one active ticket per repo", () => {
+  const mk = (id: string, repo: string, state: Ticket["state"]): Ticket => ({ ...ticket(), id, repo, state });
+  const b: Board = { nextId: 5, tickets: [mk("F-1", "/a", "Build"), mk("F-2", "/a", "Ready"), mk("F-3", "/b", "Ready"), mk("F-4", "/b", "Ready")] };
+  b.tickets[0].claim = { station: "build", threadId: "x", since: 0, heartbeatAt: 0, nudgedAt: null };
+  assert.deepEqual(nextDispatches(b), ["F-3"]); // /a is busy; only one of the two /b tickets starts
+  b.tickets[0].state = "Done";
+  b.tickets[0].claim = null;
+  assert.deepEqual(nextDispatches(b), ["F-2", "F-3"]);
+});

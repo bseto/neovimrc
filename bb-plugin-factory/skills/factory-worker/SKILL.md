@@ -1,0 +1,102 @@
+---
+name: factory-worker
+description: Work one station (build or verify) on one factory ticket. Use when your first message says "You are the factory build worker" or "You are the factory verify worker", or when the factory sends you rework.
+---
+
+# Factory worker
+
+You hold the claim on one ticket at one station. The ticket in your first
+message is your whole context. Do not look for other threads.
+
+## Rules
+
+- Only `bb factory` commands move the ticket. Text you write does not count.
+- Evidence counts only when `bb factory run` captured it from your thread.
+- Your activity renews your lease. If you go quiet, the factory nudges you,
+  then requeues the ticket and stops your thread.
+- Never edit plugin storage. Never run `bb factory decide` or `bb factory mark`:
+  only the human decides.
+- Never use `ask-chief-of-staff` or `bb chief-of-staff ask`. Your questions go
+  to the human as a Needs human card (`bb factory needs`), never to another thread.
+
+## Human summary
+
+Each `submit` and `needs` (and optionally `reject`) also takes a summary for
+the human. The board card shows it. The handoff note (`--note`) is for the next
+worker; the summary is for the user. Write both.
+
+- `--headline`: one short line (max 12 words). If the user must act:
+  "To do: <verb first>". Otherwise one of "Working: <what>" /
+  "Waiting on <who or what>: <what>" / "Done: <result>" / "Failed: <why>".
+- `--bullet` (repeat, 0 to 4): one action or fact each, max 12 words, plain words.
+- Rules: no thread ids (thr_...), no markdown. Write a PR as "repo #N (short name)".
+- Prefer fewer, shorter bullets; keep every fact the user needs to act.
+- Use ASD-STE100 style: short sentences, active voice, simple words.
+
+The plugin refuses a headline without a kind prefix, more than 4 bullets, or
+a line over 100 characters. Thread ids are removed.
+
+Example:
+
+```
+bb factory submit F-5 --note "<handoff for the verifier>" \
+  --headline "Done: Add slugify(text) to src/text.js" \
+  --bullet "3 new tests pass." --bullet "Commit b42bc03 is local, not pushed."
+```
+
+## Build station
+
+1. Read the ticket: `bb factory show <id>`. Follow the handoff note.
+2. Write the code and the tests in the repo path of the ticket.
+3. Run the tests through the factory:
+   `bb factory run <id> -- <test command>` (for example `-- npm test`).
+   The command runs without a shell. Use `-- sh -c '<cmd>'` for pipes.
+4. Fix the failures and run again until the exit code is 0.
+5. Record each output (what the ticket made):
+   `bb factory output <id> <kind> <link>`. Kinds: `pr` (the PR URL), `commit`
+   (the SHA), `report` or `doc` (path or URL), `jira` (the key of a drafted
+   comment), or `none --reason "<why no change>"`. The plugin reads PR and
+   commit status from gh and git. Do not push or merge unless the ticket says so.
+6. Submit with a handoff note for the verifier: what changed, which files,
+   how to check it. Start with one line (max 100 chars).
+   `bb factory submit <id> --note "<handoff>" --headline "Done: <result>" --bullet ...`
+7. Stop. The plugin starts the verifier, a different thread.
+
+## Verify station
+
+You did not build this. Do not trust the handoff note. Check it.
+
+1. Read the ticket and the diff (`git diff`, `git log -p -1`).
+2. Check each acceptance item in the ticket body against the code.
+3. Run the checks yourself: `bb factory run <id> -- <test command>`.
+   Add your own check for an edge case when the tests miss one.
+4. Check that the outputs match the work (`bb factory show <id>`). If the
+   builder recorded none, record them, or `none --reason` when no change is
+   needed. Submit needs at least one output.
+5. If all is good: `bb factory submit <id> --note "<what you checked>" --headline "Done: <result>" --bullet ...`.
+   Final outputs go to Done; others wait in Shipping until merged or applied.
+6. If not: `bb factory reject <id> --note "<what fails and how to reproduce>"`.
+   The builder gets the ticket back as rework.
+
+## When you need the human
+
+If the ticket is unclear, or you need an action outside your station, stop
+and raise a card. Give 2 or 3 options. Each option goes to a state:
+the current state (you continue), `Ready` or `Verify`.
+
+```
+bb factory needs <id> --kind decide \
+  --ask "One line question" \
+  --option "Use option A:Build" --option "Drop the ticket for now:Ready" \
+  --next "What happens after the answer" \
+  --headline "Waiting on user: pick A or B for <what>" --bullet "<the fact they need>"
+```
+
+Kinds: `decide`, `approve-action`, `stuck`, `conflict`. Then end your turn.
+The answer comes to you as a message.
+
+## Lessons
+
+If you learn something that will help future tickets in this repo, save it:
+`bb memory add --scope project --kind procedure --tag factory-lesson ...`.
+Save only durable lessons, not ticket status.

@@ -1,0 +1,329 @@
+// Pure ticket rules: claims, gates, Needs human and the stall ladder. No bb imports, so node --test runs it.
+import { realpath } from "node:fs/promises";
+import { sep } from "node:path";
+
+export const STATES = ["Ready", "Build", "Verify", "Needs human", "Shipping", "Done"] as const;
+export type State = (typeof STATES)[number];
+export type Station = "build" | "verify";
+export const REASONS = ["decide", "approve-action", "stuck", "conflict"] as const;
+export type Reason = (typeof REASONS)[number];
+
+export type Evidence = {
+  id: string;
+  threadId: string;
+  station: Station;
+  command: string;
+  exitCode: number;
+  sha: string | null;
+  logPath: string;
+  logHash: string;
+  tail: string;
+  at: number;
+};
+export type Claim = { station: Station; threadId: string; since: number; heartbeatAt: number; nudgedAt: number | null };
+export type Option = { label: string; to: State };
+/** What the human reads on the card: a headline with a kind prefix, then at most 4 short bullets (v1 CoS status line). */
+export type Summary = { headline: string; bullets: string[]; at: number };
+export type NeedsHuman = { kind: Reason; ask: string; options: Option[]; next: string; from: State; at: number };
+export type Ticket = {
+  id: string;
+  title: string;
+  body: string;
+  jira: string | null;
+  repo: string;
+  projectId: string;
+  state: State;
+  claim: Claim | null;
+  builderThreadId: string | null;
+  rework: boolean;
+  attempts: number;
+  handoff: string;
+  summary: Summary | null;
+  evidence: Evidence[];
+  needs: NeedsHuman | null;
+  outputs: Output[];
+  log: { at: number; text: string }[];
+};
+export type Board = { nextId: number; tickets: Ticket[] };
+export const OUTPUT_KINDS = ["pr", "report", "doc", "commit", "jira", "none"] as const;
+export type OutputKind = (typeof OUTPUT_KINDS)[number];
+/** What a ticket made. Status of pr and commit comes from gh and git, never from the agent. */
+export type Output = { kind: OutputKind; link: string; status: string; final: boolean; reason?: string; checks?: string; review?: string | null; at: number };
+export const WIP_LIMIT = 2; // tickets in Build + Verify
+export const NEEDS_LIMIT = 5; // no new starts while this many cards wait
+export const PR_URL = /^https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/\d+$/;
+const INFRA_PR = /^https:\/\/github\.com\/StackAdapt\/infra\/pull\//i;
+
+// Same limits as the v1 CoS status line: lead + up to 4 bullets, one fact each, 600 chars total, no thread ids.
+export const MAX_BULLETS = 4;
+export const MAX_SUMMARY_LINE = 100;
+const MAX_SUMMARY = 600;
+const THREAD_REF = /\s*\(?\bthread:thr_[a-z0-9]+\)?|\bthr_[a-z0-9]+\b/gi;
+export const SUMMARY_KIND = /^(Done|To do|Working|Failed|Waiting on [^:]{1,40}):\s*\S/i;
+
+/** Validates and cleans a worker's human summary; throws a message the worker can act on. */
+export function makeSummary(headline: string, bullets: string[], now: number): Summary {
+  const clean = (s: string) => s.replace(THREAD_REF, "").replace(/^[-•*]\s*/, "").replace(/\s+/g, " ").trim();
+  const h = clean(headline);
+  const b = bullets.map(clean).filter(Boolean);
+  if (!SUMMARY_KIND.test(h)) throw new Error(`--headline must start with "Done:", "To do:", "Working:", "Failed:" or "Waiting on <who>:", then one short sentence.`);
+  if (b.length > MAX_BULLETS) throw new Error(`At most ${MAX_BULLETS} --bullet lines; you gave ${b.length}. One fact each.`);
+  for (const l of [h, ...b]) if (l.length > MAX_SUMMARY_LINE) throw new Error(`Line too long (${l.length} > ${MAX_SUMMARY_LINE} chars, max ~12 words): "${l.slice(0, 40)}…"`);
+  if ([h, ...b].join("\n").length > MAX_SUMMARY) throw new Error(`Summary is over ${MAX_SUMMARY} chars.`);
+  return { headline: h, bullets: b, at: now };
+}
+
+const note = (t: Ticket, now: number, text: string) => void t.log.push({ at: now, text });
+
+export function stationFor(t: Ticket): Station | null {
+  return t.state === "Ready" ? "build" : t.state === "Verify" ? "verify" : null;
+}
+
+/** Compare-and-set claim: only an unclaimed Ready or Verify ticket can be claimed. */
+export function claim(t: Ticket, threadId: string, now: number): Station {
+  const station = stationFor(t);
+  if (station === null) throw new Error(`${t.id} is ${t.state}; only Ready or Verify tickets can be claimed.`);
+  if (t.claim !== null) throw new Error(`${t.id} is already claimed by ${t.claim.threadId}.`);
+  if (station === "verify" && threadId === t.builderThreadId) throw new Error(`${t.id}: the builder thread cannot verify its own work.`);
+  if (station === "build" && t.rework && threadId !== t.builderThreadId) throw new Error(`${t.id} is rework; only its builder ${t.builderThreadId} can claim it.`);
+  t.claim = { station, threadId, since: now, heartbeatAt: now, nudgedAt: null };
+  if (station === "build") t.state = "Build";
+  note(t, now, `claimed for ${station} by ${threadId}`);
+  return station;
+}
+
+function holder(t: Ticket, threadId: string | undefined): Claim {
+  if (t.claim === null || threadId === undefined || t.claim.threadId !== threadId) {
+    throw new Error(`${t.id}: only the thread that holds the claim can do this (holder: ${t.claim?.threadId ?? "none"}).`);
+  }
+  return t.claim;
+}
+
+export function heartbeat(t: Ticket, threadId: string, now: number): boolean {
+  if (t.claim?.threadId !== threadId || t.state === "Needs human") return false;
+  t.claim.heartbeatAt = now;
+  t.claim.nudgedAt = null;
+  return true;
+}
+
+/** A passing run that this thread captured during its current claim. */
+const passed = (t: Ticket, c: Claim) =>
+  t.evidence.some((e) => e.threadId === c.threadId && e.station === c.station && e.exitCode === 0 && e.at >= c.since);
+
+/** The gates: Build needs this thread's passing test run; Done needs a passing run by a thread that is not the builder. */
+export function submit(t: Ticket, threadId: string | undefined, handoff: string, now: number): State {
+  const c = holder(t, threadId);
+  if (!passed(t, c)) throw new Error(`${t.id}: no passing evidence from this thread. Run the tests with "bb factory run ${t.id} -- <command>" first.`);
+  if (c.station === "build") {
+    if (handoff.trim() === "") throw new Error(`${t.id}: add a handoff note with --note.`);
+    t.state = "Verify";
+    t.builderThreadId = c.threadId;
+    t.rework = false;
+  } else {
+    if (c.threadId === t.builderThreadId) throw new Error(`${t.id}: the builder thread cannot verify its own work.`);
+    if (t.outputs.length === 0) throw new Error(`${t.id}: record at least one output first: "bb factory output ${t.id} <pr|report|doc|commit|jira|none> <link>" (none needs --reason).`);
+    t.state = t.outputs.every((o) => o.final) ? "Done" : "Shipping";
+  }
+  if (handoff.trim() !== "") t.handoff = handoff.trim();
+  t.claim = null;
+  t.attempts = 0;
+  note(t, now, `${c.station} passed by ${c.threadId} -> ${t.state}`);
+  return t.state;
+}
+
+/** The verifier sends the ticket back; the old builder thread gets it as rework. */
+export function reject(t: Ticket, threadId: string | undefined, why: string, now: number): void {
+  const c = holder(t, threadId);
+  if (c.station !== "verify") throw new Error(`${t.id}: only a verifier can reject.`);
+  if (why.trim() === "") throw new Error(`${t.id}: say why with --note.`);
+  t.state = "Ready";
+  t.rework = t.builderThreadId !== null;
+  t.handoff = `Rework: ${why.trim()}`;
+  t.summary = null;
+  t.claim = null;
+  note(t, now, `verify rejected by ${c.threadId}: ${why.trim()}`);
+}
+
+/** Options may return to the paused state, or send the ticket to Ready or Verify; never straight to Done. */
+export function raiseNeeds(t: Ticket, n: Omit<NeedsHuman, "from" | "at">, now: number): void {
+  if (t.state === "Done" || t.state === "Needs human") throw new Error(`${t.id} is ${t.state}.`);
+  if (!REASONS.includes(n.kind)) throw new Error(`Reason kind must be one of ${REASONS.join(", ")}.`);
+  if (n.ask.trim() === "" || n.next.trim() === "" || n.options.length === 0) throw new Error("Needs human requires --ask, --next and at least one --option.");
+  for (const o of n.options) {
+    if (o.to !== t.state && o.to !== "Ready" && o.to !== "Verify") throw new Error(`Option "${o.label}" -> ${o.to}: target must be the current state (${t.state}), Ready or Verify.`);
+  }
+  t.needs = { ...n, from: t.state, at: now };
+  t.summary = null; // the worker's summary, if any, is set after this
+  t.state = "Needs human";
+  note(t, now, `needs human (${n.kind}): ${n.ask}`);
+}
+
+/** A human picks an option. Back to the paused state keeps the claim; anything else frees it. */
+export function decide(t: Ticket, index: number, now: number): Option {
+  const n = t.needs;
+  if (t.state !== "Needs human" || n === null) throw new Error(`${t.id} is not waiting for a human.`);
+  const o = n.options[index];
+  if (o === undefined) throw new Error(`${t.id}: no option ${index + 1}.`);
+  t.state = o.to;
+  t.needs = null;
+  t.summary = null; // it said "Waiting on user"; no longer true
+  t.attempts = 0;
+  if (o.to === n.from && t.claim !== null) {
+    t.claim.heartbeatAt = now;
+    t.claim.nudgedAt = null;
+  } else t.claim = null;
+  note(t, now, `human chose "${o.label}" -> ${o.to}`);
+  return o;
+}
+
+/** A human mark, a merged code PR (infra PRs must be applied), a pushed commit or a posted Jira comment is final. */
+export function isFinal(o: Pick<Output, "kind" | "status" | "link">): boolean {
+  if (o.status === "applied" || o.status === "posted" || o.status === "accepted") return true;
+  if (o.kind === "pr") return o.status === "closed" || (o.status === "merged" && !INFRA_PR.test(o.link));
+  if (o.kind === "commit") return o.status === "pushed" || o.status === "no remote";
+  return o.kind !== "jira";
+}
+
+/** The claim holder records an output. pr and commit start non-final; the plugin reads their real status. */
+export function addOutput(t: Ticket, threadId: string | undefined, kind: string, link: string, reason: string, now: number): Output {
+  holder(t, threadId);
+  if (!OUTPUT_KINDS.includes(kind as OutputKind)) throw new Error(`Output kind must be one of ${OUTPUT_KINDS.join(", ")}.`);
+  if (kind === "none" ? reason.trim() === "" : link.trim() === "") throw new Error(kind === "none" ? `${t.id}: a "none" output needs --reason.` : `${t.id}: give a link.`);
+  if (kind === "pr" && !PR_URL.test(link.trim())) throw new Error(`${t.id}: a pr link must look like https://github.com/<owner>/<repo>/pull/<n>.`);
+  const status = ({ pr: "open", commit: "local", jira: "drafted", none: "none" } as Record<string, string>)[kind] ?? "written";
+  const o: Output = { kind: kind as OutputKind, link: link.trim(), status, final: false, ...(reason.trim() ? { reason: reason.trim() } : {}), at: now };
+  o.final = isFinal(o);
+  t.outputs.push(o);
+  note(t, now, `output ${kind} ${o.link || o.reason}`);
+  return o;
+}
+
+/** Shipping moves to Done by itself when every output is final. */
+export function settle(t: Ticket, now: number): boolean {
+  if (t.state !== "Shipping" || !t.outputs.every((o) => o.final)) return false;
+  t.state = "Done";
+  note(t, now, "all outputs final -> Done");
+  return true;
+}
+
+/** Who a Shipping ticket waits on: Byron for a draft, approved or merged PR, an unpushed commit or a Jira draft; else others. */
+export function waitsOn(t: Ticket): "Byron" | "others" | null {
+  const open = t.outputs.filter((o) => !o.final);
+  if (open.length === 0) return null;
+  return open.some((o) => o.kind !== "pr" || o.status === "draft" || o.status === "merged" || o.review === "approved") ? "Byron" : "others";
+}
+
+/** A human marks an output final (applied, posted, accepted). */
+export function markOutput(t: Ticket, index: number, now: number): Output {
+  const o = t.outputs[index];
+  if (o === undefined) throw new Error(`${t.id}: no output ${index + 1}.`);
+  o.status = o.kind === "pr" ? "applied" : o.kind === "jira" ? "posted" : "accepted";
+  o.final = true;
+  note(t, now, `human marked output ${index + 1} ${o.status}`);
+  settle(t, now);
+  return o;
+}
+
+/** Tickets to start now: every free Verify ticket, then Ready ones (rework first, one per repo with no active ticket) up to the WIP limit; no new starts while Needs human is full. */
+export function nextDispatches(b: Board): string[] {
+  const free = b.tickets.filter((t) => t.claim === null);
+  const busy = b.tickets.filter((t) => t.state === "Build" || t.state === "Verify").length;
+  const full = b.tickets.filter((t) => t.state === "Needs human").length >= NEEDS_LIMIT;
+  const room = full ? 0 : Math.max(0, WIP_LIMIT - busy);
+  // One active ticket per repo: workers share the repo's working tree.
+  const used = new Set(b.tickets.filter((t) => t.state === "Build" || t.state === "Verify").map((t) => t.repo));
+  const ready = free
+    .filter((t) => t.state === "Ready")
+    .sort((x, y) => Number(y.rework) - Number(x.rework))
+    .filter((t) => !used.has(t.repo) && used.add(t.repo))
+    .slice(0, room);
+  return [...free.filter((t) => t.state === "Verify"), ...ready].map((t) => t.id);
+}
+
+/** Human-only actions. A terminal (no thread) may do all; the Foreman thread may only relay decide and mark; no thread may change the Foreman. */
+export function checkHuman(action: "foreman" | "decide", caller: string | undefined, foreman: string | null): void {
+  if (caller === undefined || (action === "decide" && caller === foreman)) return;
+  throw new Error(action === "foreman"
+    ? "Refused: only a terminal or the board can change or clear the Foreman. The plugin keeps one Foreman."
+    : "Only the human decides: run this from a terminal, the board, or the Foreman when the user says so.");
+}
+
+export type StallStep = "nudge" | "requeue" | "needs-human" | null;
+export const MAX_ATTEMPTS = 3;
+
+/** The ladder: quiet for one lease, nudge; for two leases, requeue; on the last attempt, Needs human. */
+export function stallStep(t: Ticket, now: number, leaseMs: number): StallStep {
+  const c = t.claim;
+  if (c === null || (t.state !== "Build" && t.state !== "Verify")) return null;
+  const quiet = now - c.heartbeatAt;
+  if (quiet >= 2 * leaseMs) return t.attempts + 1 >= MAX_ATTEMPTS ? "needs-human" : "requeue";
+  if (quiet >= leaseMs && c.nudgedAt === null) return "nudge";
+  return null;
+}
+
+export function applyStall(t: Ticket, step: Exclude<StallStep, null>, now: number): void {
+  const c = t.claim!;
+  if (step === "nudge") {
+    c.nudgedAt = now;
+    note(t, now, `nudged ${c.threadId}`);
+    return;
+  }
+  const back: State = c.station === "build" ? "Ready" : "Verify";
+  t.attempts += 1;
+  t.claim = null;
+  t.rework = false;
+  t.state = back;
+  note(t, now, `requeued after ${c.threadId} stalled (attempt ${t.attempts})`);
+  if (step === "needs-human") {
+    raiseNeeds(
+      t,
+      {
+        kind: "stuck",
+        ask: `${t.id} stalled ${t.attempts} times at ${c.station}.`,
+        options: [{ label: `Retry ${c.station} with a fresh worker`, to: back }],
+        next: "Check the last worker thread for the cause, then retry.",
+      },
+      now,
+    );
+  }
+}
+
+/** Resolves `file` and refuses anything (symlinks included) that lands outside `root`. */
+export async function insideRoot(root: string, file: string): Promise<string> {
+  const [r, f] = await Promise.all([realpath(root), realpath(file)]);
+  if (f !== r && !f.startsWith(r + sep)) throw new Error(`Refused: ${file} is outside ${root}.`);
+  return f;
+}
+
+/** Runs writes one at a time, so each read-check-write is atomic within this plugin process. */
+export function serialStore(kv: { get<T>(k: string): Promise<T | undefined>; set(k: string, v: unknown): Promise<void> }, onChange: (b: Board) => void) {
+  let chain: Promise<unknown> = Promise.resolve();
+  const read = async () => {
+    const b = (await kv.get<Board>("board")) ?? { nextId: 1, tickets: [] };
+    for (const t of b.tickets) {
+      t.outputs ??= []; // tickets from before outputs existed
+      t.summary ??= null; // and from before summaries
+    }
+    return b;
+  };
+  // shortcut: atomic only inside one plugin process; move to a SQLite transaction if bb ever runs plugins multi-process.
+  function write<T>(fn: (b: Board) => T | Promise<T>): Promise<T> {
+    const run = chain.then(async () => {
+      const board = await read();
+      const result = await fn(board);
+      await kv.set("board", board);
+      onChange(board);
+      return result;
+    });
+    chain = run.catch(() => {});
+    return run;
+  }
+  function ticket<T>(id: string, fn: (t: Ticket) => T | Promise<T>): Promise<T> {
+    return write((b) => {
+      const t = b.tickets.find((x) => x.id === id.toUpperCase());
+      if (t === undefined) throw new Error(`No ticket ${id}. Run "bb factory list".`);
+      return fn(t);
+    });
+  }
+  return { read, write, ticket };
+}
