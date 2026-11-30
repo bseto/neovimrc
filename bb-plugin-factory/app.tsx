@@ -120,6 +120,8 @@ function headline(t: Ticket, s: FactoryState): string {
   if (t.claim && (t.state === "Build" || t.state === "Verify")) return `Working: ${t.claim.station === "build" ? "building" : "verifying"} ${t.title}`;
   if (t.summary) return t.summary.headline;
   if (t.needs) return `Waiting on user: ${t.needs.ask}`;
+  if (t.state === "Dropped") return `Dropped: ${t.title}`;
+  if (t.parked && t.state !== "Done") return `To do: press Start to restart ${t.title}`;
   if (t.state === "Ready") return t.rework ? `Waiting on builder: rework ${t.title}` : `Waiting on a free slot: ${t.title}`;
   if (t.state === "Verify") return `Waiting on verifier: ${t.title}`;
   if (t.state === "Shipping") return `Waiting on ${s.waits[t.id] === "Byron" ? "user" : "others"}: ship ${t.title}`;
@@ -135,7 +137,7 @@ function TicketCard({ t, s, now, act }: { t: Ticket; s: FactoryState; now: numbe
   const live = t.state === "Needs human" || ((t.state === "Build" || t.state === "Verify") && t.claim !== null);
   return (
     <div
-      className={cn("cos-card flex min-w-0 shrink-0 flex-col gap-2 rounded-lg border border-l-[3px] border-border bg-card p-4 text-xs hover:border-ring", live && "cos-pulse")}
+      className={cn("cos-card flex min-w-0 shrink-0 flex-col gap-2 rounded-lg border border-l-[3px] border-border bg-card p-4 text-xs hover:border-ring", live && "cos-pulse", t.state === "Dropped" && "opacity-50")}
       style={{ borderLeftColor: "var(--cos-ac)" }}
     >
       <button type="button" aria-expanded={open} onClick={() => setOpen(!open)} className="flex min-w-0 flex-col gap-1 text-left">
@@ -213,7 +215,7 @@ function BoardView({ s, now, act }: { s: FactoryState; now: number; act: Actions
     <div className="cos-board -mx-4 flex snap-x snap-mandatory items-start gap-3 overflow-x-auto px-4 pb-2 md:mx-0 md:px-0">
       <style>{BOARD_CSS}</style>
       {COLUMNS.map((col) => {
-        const items = s.tickets.filter((t) => t.state === col);
+        const items = s.tickets.filter((t) => t.state === col || (col === "Done" && t.state === "Dropped")); // Dropped shows greyed under Done
         const count = col === "Needs human" ? `${items.length}/${s.limits.needs}` : String(items.length);
         return (
           <section key={col} aria-label={col} style={accent(TONE[col])} className={cn("flex shrink-0 snap-start flex-col gap-2 rounded-lg bg-muted/40 p-2", items.length === 0 ? "w-11 min-w-11" : "w-[280px] min-w-[280px] flex-1")}>
@@ -347,6 +349,9 @@ function FactoryPage() {
             <Icon name="MessageSquare" className="size-3.5" />
             {data?.foremanThreadId ? "Open Foreman" : "Start Foreman"}
           </Button>
+          {data?.foremanThreadId ? (
+            <Button size="sm" variant="ghost" onClick={() => rpc.call("foreman_clear").then(refetch, report)}>Clear Foreman</Button>
+          ) : null}
         </div>
         {error === null ? null : <p role="alert" className="mt-3 text-sm text-destructive">{error}</p>}
         <div className="mt-3">

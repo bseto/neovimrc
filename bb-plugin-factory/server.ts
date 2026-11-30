@@ -5,13 +5,13 @@ import { createHash, randomUUID } from "node:crypto";
 import { mkdir, readFile, realpath, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { isAbsolute, join } from "node:path";
-import { defineRpcContract, type BbPluginApi } from "@get-bb/plugin-sdk";
+import { defineRpcContract, type BbPluginApi, type ExperimentalPluginRpcHandlerContext } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import {
-  addOutput, applyStall, checkHuman, claim, decide, heartbeat, insideRoot, isFinal, makeSummary, markOutput, NEEDS_LIMIT, nextDispatches, OUTPUT_KINDS, raiseNeeds, REASONS, reject,
+  addOutput, applyStall, claim, decide, held, heartbeat, HUMAN_ONLY, insideRoot, isFinal, makeSummary, markOutput, NEEDS_LIMIT, nextDispatches, OUTPUT_KINDS, raiseNeeds, REASONS, reject,
   serialStore, settle, STATES, stallStep, stationFor, submit, waitsOn, WIP_LIMIT,
   type Board, type Evidence, type Option, type Output, type Reason, type State, type Ticket,
-} from "./lib/factory";
+} from "./lib/factory.ts";
 
 export type { Board, Evidence, Output, Ticket };
 export type FactoryState = {
@@ -29,6 +29,7 @@ export const rpcContract = defineRpcContract({
   decide: { input: z.object({ id: z.string(), index: z.number().int().min(0) }), output: z.object({ state: z.string() }) },
   evidence_log: { input: z.object({ id: z.string(), evidenceId: z.string() }), output: z.object({ text: z.string() }) },
   foreman_open: { input: z.null(), output: z.object({ threadId: z.string() }) },
+  foreman_clear: { input: z.null(), output: z.object({ threadId: z.string() }) },
   mark: { input: z.object({ id: z.string(), index: z.number().int().min(0) }), output: z.object({ state: z.string() }) },
 });
 
@@ -115,9 +116,9 @@ const usage = `Usage:
   bb factory reject <id> --note <why> [--headline ... --bullet ...]  verifier: send back to the builder as rework
   bb factory needs <id> --kind <${REASONS.join("|")}> --ask <text> --option "<label>:<Ready|Build|Verify>"... --next <text> --headline "<Done|To do|Waiting on X|Failed>: <one sentence>" [--bullet <fact>]...(max 4)
   bb factory output <id> <${OUTPUT_KINDS.join("|")}> [<link>] [--reason <text>]  worker: record what the ticket made
-  bb factory decide <id> <option-number>   human (terminal or Foreman only)
-  bb factory mark <id> <output-number>     human: mark an output final (applied, posted, accepted)
-  bb factory foreman [--clear]             human (terminal only): show or re-create the Foreman, or clear its context
+  bb factory foreman                       show the Foreman (the plugin re-creates it when needed)
+
+Only the human answers Needs human cards, marks outputs final and clears the Foreman, on the Factory board.
 
 Ready tickets start by themselves (WIP ${WIP_LIMIT} in Build + Verify; no new starts at ${NEEDS_LIMIT} Needs human cards).
 Verify starts after Build. Non-final outputs wait in Shipping; Done comes when all are final.`;
@@ -144,8 +145,8 @@ export default async function plugin(bb: BbPluginApi) {
 
   const briefOf = (b: Board) => [
     "# Factory board (injected at session start; `bb factory list` is live)",
-    ...b.tickets.filter((t) => t.state !== "Done").map((t) => line(t, Date.now())),
-    `Done: ${b.tickets.filter((t) => t.state === "Done").length} tickets.`,
+    ...b.tickets.filter((t) => t.state !== "Done" && t.state !== "Dropped").map((t) => line(t, Date.now())),
+    `Done: ${b.tickets.filter((t) => t.state === "Done").length} tickets. Dropped: ${b.tickets.filter((t) => t.state === "Dropped").length}.`,
   ].join("\n");
 
   /** One line to the Foreman per event that matters; archive workers at Done; start what can start. */
@@ -158,8 +159,8 @@ export default async function plugin(bb: BbPluginApi) {
       if (was === undefined || was === t.state) continue;
       if (t.state === "Needs human") tell(`${t.id} Needs human (${t.needs?.kind}): ${t.needs?.ask}`);
       else if (t.state === "Shipping") tell(`${t.id} Shipping, waits on ${waitsOn(t)}.`);
-      else if (t.state === "Done") {
-        tell(`${t.id} Done.`);
+      else if (t.state === "Done" || t.state === "Dropped") {
+        tell(`${t.id} ${t.state}.`);
         void archiveWorkers(t);
       }
     }
@@ -168,8 +169,8 @@ export default async function plugin(bb: BbPluginApi) {
 
   // shortcut: threads still busy at Done are archived on their next idle event; lost on a plugin restart.
   const archiveLater = new Set<string>();
-  async function archiveWorkers(t: Ticket) {
-    const ids = new Set([t.builderThreadId, ...t.evidence.map((e) => e.threadId)].filter((x): x is string => !!x && !x.startsWith("pending-")));
+  async function archiveWorkers(t: Ticket, also: string | null = null) {
+    const ids = new Set([also, t.builderThreadId, ...t.evidence.map((e) => e.threadId)].filter((x): x is string => !!x && !x.startsWith("pending-")));
     for (const threadId of ids) {
       const th = await bb.sdk.threads.get({ threadId }).catch(() => null);
       if (th === null || th.archivedAt !== null) continue;
@@ -215,9 +216,12 @@ export default async function plugin(bb: BbPluginApi) {
     ].join("\n");
   }
 
-  async function dispatch(id: string): Promise<string> {
+  /** `human` is true only for the board's Start button; it alone restarts a held ticket. */
+  async function dispatch(id: string, human = false): Promise<string> {
     const pending = `pending-${randomUUID().slice(0, 8)}`;
     const { t, station, reuse } = await store.ticket(id, (t) => {
+      if (held(t) && !human) throw new Error(`${t.id} is parked after a Needs human answer. Only the human restarts it, on the Factory board.`);
+      if (human) { t.parked = false; t.needsInRow = 0; }
       const reuse = stationFor(t) === "build" && t.rework ? t.builderThreadId : null;
       const station = claim(t, reuse ?? pending, Date.now());
       return { t: structuredClone(t), station, reuse };
@@ -293,7 +297,8 @@ export default async function plugin(bb: BbPluginApi) {
       holder = t.claim?.threadId ?? null;
       return { o: decide(t, index, Date.now()), t: structuredClone(t) };
     });
-    if (holder !== null) {
+    if (holder !== null && o.to === "Dropped") void archiveWorkers(t, holder);
+    else if (holder !== null) {
       const resumed = t.claim?.threadId === holder;
       await say(holder, resumed
         ? `Human decision on ${t.id}: "${o.label}". You still hold the claim; continue.`
@@ -375,7 +380,7 @@ export default async function plugin(bb: BbPluginApi) {
   const checkedAt = new Map<string, number>();
   async function refreshOutputs(only?: string) {
     for (const t of (await store.read()).tickets) {
-      if (t.state === "Done" || (only !== undefined && t.id !== only)) continue;
+      if (t.state === "Done" || t.state === "Dropped" || (only !== undefined && t.id !== only)) continue;
       for (const [i, o] of t.outputs.entries()) {
         const key = `${t.id}#${i}`;
         if (o.final || (o.kind !== "pr" && o.kind !== "commit")) continue;
@@ -413,10 +418,15 @@ export default async function plugin(bb: BbPluginApi) {
     foremanBrief = briefOf(b);
   }
 
+  // The SDK tells only "plugin" from "client"; the app, the bb CLI and agents are all "client", so this blocks other plugins only.
+  // shortcut: an agent can still POST to this local RPC route; move human actions to bb.ui.requestInput if that matters.
+  const human = (ctx: ExperimentalPluginRpcHandlerContext) => {
+    if (ctx.experimental_caller.kind !== "client") throw new Error("Refused: only the Factory board does this.");
+  };
   bb.rpc.register(rpcContract, {
     state,
-    dispatch: async ({ id }) => ({ threadId: await dispatch(id) }),
-    decide: async ({ id, index }) => ({ state: (await decideAndTell(id, index)).state }),
+    dispatch: async ({ id }, ctx) => (human(ctx), { threadId: await dispatch(id, true) }),
+    decide: async ({ id, index }, ctx) => (human(ctx), { state: (await decideAndTell(id, index)).state }),
     evidence_log: async ({ id, evidenceId }) => {
       const e = (await store.read()).tickets.find((t) => t.id === id)?.evidence.find((x) => x.id === evidenceId);
       if (e === undefined) throw new Error("No such evidence.");
@@ -425,7 +435,8 @@ export default async function plugin(bb: BbPluginApi) {
       return { text: (await readFile(file, "utf8")).slice(-200_000) };
     },
     foreman_open: async () => ({ threadId: await ensureForeman() }),
-    mark: async ({ id, index }) => ({ state: await store.ticket(id, (t) => (markOutput(t, index, Date.now()), t.state)) }),
+    foreman_clear: async (_, ctx) => (human(ctx), { threadId: await clearForeman() }),
+    mark: async ({ id, index }, ctx) => (human(ctx), { state: await store.ticket(id, (t) => (markOutput(t, index, Date.now()), t.state)) }),
   });
 
   // Heartbeat: any event on a claim holder's thread renews its lease (written at most every 30s).
@@ -478,9 +489,7 @@ export default async function plugin(bb: BbPluginApi) {
       { name: "reject", summary: "Verifier: send back as rework", usage: "bb factory reject <id> --note <why> [--headline <text> --bullet <fact>...]" },
       { name: "needs", summary: "Raise a Needs human card", usage: `bb factory needs <id> --kind <${REASONS.join("|")}> --ask <text> --option "<label>:<state>"... --next <text> --headline "<Done|To do|Waiting on X|Failed>: <one sentence>" [--bullet <fact>]...(max 4)` },
       { name: "output", summary: "Record what the ticket made", usage: `bb factory output <id> <${OUTPUT_KINDS.join("|")}> [<link>] [--reason <text>]` },
-      { name: "decide", summary: "Human: pick a Needs human option", usage: "bb factory decide <id> <option-number>" },
-      { name: "mark", summary: "Human: mark an output final", usage: "bb factory mark <id> <output-number>" },
-      { name: "foreman", summary: "Terminal only: show the Foreman or clear its context", usage: "bb factory foreman [--clear]" },
+      { name: "foreman", summary: "Show the Foreman", usage: "bb factory foreman" },
     ],
     async run(argv, ctx) {
       const dash = argv.indexOf("--");
@@ -576,23 +585,11 @@ export default async function plugin(bb: BbPluginApi) {
             await refreshOutputs(id.toUpperCase());
             return ok(o, `${id.toUpperCase()} output ${o.kind} recorded (${o.status}${o.final ? ", final" : ", the plugin tracks it"}).`);
           }
-          case "mark": {
-            const n = Number(args[0]);
-            if (!id || !Number.isInteger(n) || n < 1) break;
-            checkHuman("decide", ctx.threadId, await getForeman());
-            const t = await store.ticket(id, (t) => (markOutput(t, n - 1, now), structuredClone(t)));
-            return ok(t, `${t.id} output ${n} ${t.outputs[n - 1].status} -> ${t.state}`);
-          }
-          case "decide": {
-            const n = Number(args[0]);
-            if (!id || !Number.isInteger(n) || n < 1) break;
-            checkHuman("decide", ctx.threadId, await getForeman());
-            const t = await decideAndTell(id, n - 1);
-            return ok(t, `${t.id} -> ${t.state}`);
-          }
+          case "decide":
+          case "mark":
+            return { exitCode: 1, stderr: HUMAN_ONLY[command] };
           case "foreman": {
-            checkHuman("foreman", ctx.threadId, await getForeman());
-            if (id === "--clear") return ok({ threadId: await clearForeman() }, "Foreman context cleared. The board comes back at its next turn.");
+            if (id === "--clear") return { exitCode: 1, stderr: "Refused: clear the Foreman on the Factory board." };
             const threadId = await ensureForeman();
             return ok({ threadId }, `The Foreman is ${threadId}.`);
           }

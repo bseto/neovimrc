@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { mkdtemp, mkdir, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { addOutput, applyStall, checkHuman, claim, decide, insideRoot, makeSummary, markOutput, nextDispatches, raiseNeeds, reject, serialStore, settle, stallStep, submit, waitsOn, type Board, type Ticket } from "./factory.ts";
+import { addOutput, applyStall, claim, decide, DROP, insideRoot, makeSummary, markOutput, nextDispatches, raiseNeeds, reject, serialStore, settle, stallStep, submit, waitsOn, type Board, type Ticket } from "./factory.ts";
 
 const ticket = (): Ticket => ({
   id: "F-1", title: "t", body: "", jira: null, repo: "/r", projectId: "p", state: "Ready", claim: null,
@@ -115,6 +115,9 @@ test("claims are compare-and-set, even when two land at once", async () => {
   };
   const store = serialStore(kv, () => {});
   await store.write((b) => void b.tickets.push(ticket()));
+  await store.write((b) => void (b.tickets[0].needs = { kind: "stuck", ask: "a", options: [{ label: "x", to: "Ready" }], next: "n", from: "Ready", at: 0 }));
+  assert.deepEqual((await store.read()).tickets[0].needs?.options.at(-1), DROP); // old cards get Drop
+  await store.write((b) => void (b.tickets[0].needs = null));
   const results = await Promise.allSettled(["a", "b", "c"].map((id) => store.ticket("F-1", (t) => claim(t, id, 1))));
   assert.deepEqual(results.map((r) => r.status).sort(), ["fulfilled", "rejected", "rejected"]);
   const board = await store.read();
@@ -150,23 +153,46 @@ test("Needs human: answer resumes the claim; options cannot jump to Done", () =>
   const t = ticket();
   claim(t, "b", 0);
   assert.throws(() => raiseNeeds(t, { kind: "decide", ask: "a", next: "n", options: [{ label: "x", to: "Done" }] }, 1), /target/);
-  raiseNeeds(t, { kind: "decide", ask: "Which API?", next: "Builder continues", options: [{ label: "v2", to: "Build" }, { label: "Drop", to: "Ready" }] }, 1);
+  raiseNeeds(t, { kind: "decide", ask: "Which API?", next: "Builder continues", options: [{ label: "v2", to: "Build" }, { label: "v1", to: "Ready" }] }, 1);
   assert.equal(stallStep(t, 1e9, 10), null); // a paused ticket never stalls
   decide(t, 0, 2);
   assert.equal(t.state, "Build");
   assert.equal(t.claim?.threadId, "b");
 });
 
-test("a worker cannot make itself Foreman, so it cannot decide", () => {
-  let foreman: string | null = "f";
-  const takeForeman = (caller: string | undefined) => { checkHuman("foreman", caller, foreman); foreman = caller ?? foreman; };
-  assert.throws(() => takeForeman("w"), /only a terminal/);
-  assert.equal(foreman, "f");
-  assert.throws(() => checkHuman("decide", "w", foreman), /Only the human/);
-  assert.throws(() => checkHuman("foreman", "f", foreman), /only a terminal/); // not even the Foreman can --clear or move itself
-  checkHuman("decide", "f", foreman);
-  checkHuman("decide", undefined, foreman);
-  checkHuman("foreman", undefined, foreman);
+test("every card has a built-in Drop to Dropped; workers cannot add their own drop", () => {
+  const t = ticket();
+  claim(t, "b", 0);
+  assert.throws(() => raiseNeeds(t, { kind: "decide", ask: "a", next: "n", options: [{ label: "Drop the ticket for now", to: "Ready" }] }, 1), /built-in/);
+  raiseNeeds(t, { kind: "stuck", ask: "No repo", next: "n", options: [{ label: "I fixed the path; retry", to: "Ready" }] }, 1);
+  assert.deepEqual(t.needs?.options.at(-1), DROP);
+  decide(t, t.needs!.options.length - 1, 2);
+  assert.equal(t.state, "Dropped");
+  assert.equal(t.claim, null);
+  assert.deepEqual(nextDispatches({ nextId: 2, tickets: [t] }), []);
+  assert.throws(() => raiseNeeds(t, { kind: "stuck", ask: "a", next: "n", options: [{ label: "x", to: "Ready" }] }, 3), /Dropped/);
+});
+
+test("a Needs human answer to Ready parks the ticket: no auto-dispatch until a human starts it", () => {
+  const t = ticket();
+  claim(t, "b", 0);
+  raiseNeeds(t, { kind: "stuck", ask: "No repo", next: "n", options: [{ label: "Park; fix the path first", to: "Ready" }] }, 1);
+  decide(t, 0, 2);
+  assert.equal(t.state, "Ready");
+  assert.deepEqual(nextDispatches({ nextId: 2, tickets: [t] }), []);
+});
+
+test("two cards in a row with no gate pass: the freed ticket is parked", () => {
+  const t = ticket();
+  claim(t, "b", 0);
+  raiseNeeds(t, { kind: "decide", ask: "a?", next: "n", options: [{ label: "go on", to: "Build" }] }, 1);
+  decide(t, 0, 2); // back to the paused state, claim kept
+  raiseNeeds(t, { kind: "decide", ask: "a again?", next: "n", options: [{ label: "skip to verify", to: "Verify" }] }, 3);
+  assert.equal(t.needsInRow, 2);
+  decide(t, 0, 4);
+  assert.equal(t.state, "Verify");
+  assert.equal(t.claim, null);
+  assert.deepEqual(nextDispatches({ nextId: 2, tickets: [t] }), []);
 });
 
 test("insideRoot refuses paths and symlinks that escape the root", async () => {

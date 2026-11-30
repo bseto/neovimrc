@@ -16,7 +16,8 @@ own kv, skills and memory tags.
 
 ## Model
 
-- States: Ready, Build, Verify, Needs human, Shipping, Done.
+- States: Ready, Build, Verify, Needs human, Shipping, Done, Dropped.
+  Dropped is terminal. The board shows it greyed under Done.
 - `dispatch` does an atomic claim, then starts a fresh worker thread in the
   ticket repo, under the Foreman, with parent notifications `stuck`. Rework
   goes back to the old builder thread.
@@ -33,14 +34,22 @@ own kv, skills and memory tags.
 - Outputs (`bb factory output`): pr, report, doc, commit, jira, none. PR status
   comes from `gh`, commit status from `git` (every 10 min). Non-final outputs
   wait in Shipping. Shipping goes to Done when all are final. A StackAdapt/infra
-  PR is final only when applied: `bb factory mark` or the board button.
+  PR is final only when applied: the board's Mark button.
 - Foreman: always exists (pinned, Sonnet). The plugin re-creates it when it is
   archived, injects the board at each session, sends it one line per event and
-  clears it when idle over 40% context (`bb factory foreman --clear`).
-- Workers are archived at Done.
+  clears it when idle over 40% context (or on the board's Clear Foreman button).
+- Workers are archived at Done and at Dropped.
 - Needs human cards hold a kind (`decide`, `approve-action`, `stuck`,
-  `conflict`), one ask, options (each to a state) and a next step. Only a
-  human decides: the board, a terminal, or the Foreman on the user's word.
+  `conflict`), one ask, options (each to a state) and a next step. The plugin
+  adds "Drop the ticket" (to Dropped) to every card.
+- Human-only actions (answer a card, mark an output, clear the Foreman, restart
+  a parked ticket) work only through the board RPC. The CLI refuses them for
+  every caller, with or without a thread id. The SDK cannot tell the board
+  from other local clients, so an agent could still call the RPC route.
+- Parked: an answer that sends a ticket to Ready parks it, and so does any
+  answer that frees a ticket after 2 cards in a row with no gate pass.
+  Auto-dispatch and `bb factory dispatch` skip it. The board's Start button
+  restarts it.
 - The log viewer reads only paths stored by the server, after `realpath`
   and a check that the file is inside the worker's thread storage.
 

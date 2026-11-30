@@ -14,8 +14,8 @@ message is your whole context. Do not look for other threads.
 - Evidence counts only when `bb factory run` captured it from your thread.
 - Your activity renews your lease. If you go quiet, the factory nudges you,
   then requeues the ticket and stops your thread.
-- Never edit plugin storage. Never run `bb factory decide` or `bb factory mark`:
-  only the human decides.
+- Never edit plugin storage. Only the human answers cards and marks outputs
+  final, on the Factory board.
 - Never use `ask-chief-of-staff` or `bb chief-of-staff ask`. Your questions go
   to the human as a Needs human card (`bb factory needs`), never to another thread.
 
@@ -81,13 +81,17 @@ You did not build this. Do not trust the handoff note. Check it.
 ## When you need the human
 
 If the ticket is unclear, or you need an action outside your station, stop
-and raise a card. Give 2 or 3 options. Each option goes to a state:
+and raise a card. Give 1 or 2 options. Each option goes to a state:
 the current state (you continue), `Ready` or `Verify`.
+An answer that sends the ticket to `Ready` parks it: no worker starts until
+the human presses Start on the board.
+Do not add a drop option. The plugin adds "Drop the ticket" to every card
+and refuses option labels with "drop" or "abandon".
 
 ```
 bb factory needs <id> --kind decide \
   --ask "One line question" \
-  --option "Use option A:Build" --option "Drop the ticket for now:Ready" \
+  --option "Use option A:Build" --option "Use option B:Build" \
   --next "What happens after the answer" \
   --headline "Waiting on user: pick A or B for <what>" --bullet "<the fact they need>"
 ```

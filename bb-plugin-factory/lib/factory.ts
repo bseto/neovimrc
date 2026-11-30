@@ -2,7 +2,8 @@
 import { realpath } from "node:fs/promises";
 import { sep } from "node:path";
 
-export const STATES = ["Ready", "Build", "Verify", "Needs human", "Shipping", "Done"] as const;
+// Dropped is terminal: never dispatched, not a board column.
+export const STATES = ["Ready", "Build", "Verify", "Needs human", "Shipping", "Done", "Dropped"] as const;
 export type State = (typeof STATES)[number];
 export type Station = "build" | "verify";
 export const REASONS = ["decide", "approve-action", "stuck", "conflict"] as const;
@@ -37,6 +38,10 @@ export type Ticket = {
   builderThreadId: string | null;
   rework: boolean;
   attempts: number;
+  /** Needs human cards raised since the last gate pass. */
+  needsInRow?: number;
+  /** Not auto-dispatched until a human starts it on the board. */
+  parked?: boolean;
   handoff: string;
   summary: Summary | null;
   evidence: Evidence[];
@@ -127,6 +132,7 @@ export function submit(t: Ticket, threadId: string | undefined, handoff: string,
   if (handoff.trim() !== "") t.handoff = handoff.trim();
   t.claim = null;
   t.attempts = 0;
+  t.needsInRow = 0;
   note(t, now, `${c.station} passed by ${c.threadId} -> ${t.state}`);
   return t.state;
 }
@@ -141,18 +147,25 @@ export function reject(t: Ticket, threadId: string | undefined, why: string, now
   t.handoff = `Rework: ${why.trim()}`;
   t.summary = null;
   t.claim = null;
+  t.needsInRow = 0;
   note(t, now, `verify rejected by ${c.threadId}: ${why.trim()}`);
 }
 
-/** Options may return to the paused state, or send the ticket to Ready or Verify; never straight to Done. */
+export const DROP: Option = { label: "Drop the ticket", to: "Dropped" };
+const DROP_LABEL = /\b(drop|abandon)/i;
+
+/** Options may return to the paused state, or send the ticket to Ready or Verify; never straight to Done. The plugin adds Drop. */
 export function raiseNeeds(t: Ticket, n: Omit<NeedsHuman, "from" | "at">, now: number): void {
-  if (t.state === "Done" || t.state === "Needs human") throw new Error(`${t.id} is ${t.state}.`);
+  if (t.state === "Done" || t.state === "Dropped" || t.state === "Needs human") throw new Error(`${t.id} is ${t.state}.`);
   if (!REASONS.includes(n.kind)) throw new Error(`Reason kind must be one of ${REASONS.join(", ")}.`);
   if (n.ask.trim() === "" || n.next.trim() === "" || n.options.length === 0) throw new Error("Needs human requires --ask, --next and at least one --option.");
   for (const o of n.options) {
     if (o.to !== t.state && o.to !== "Ready" && o.to !== "Verify") throw new Error(`Option "${o.label}" -> ${o.to}: target must be the current state (${t.state}), Ready or Verify.`);
+    // A "drop" to Ready restarts at once and loops; the built-in Drop goes to Dropped.
+    if (DROP_LABEL.test(o.label)) throw new Error(`Option "${o.label}": every card has a built-in "${DROP.label}" option. Do not add your own.`);
   }
-  t.needs = { ...n, from: t.state, at: now };
+  t.needs = { ...n, options: [...n.options, DROP], from: t.state, at: now };
+  t.needsInRow = (t.needsInRow ?? 0) + 1;
   t.summary = null; // the worker's summary, if any, is set after this
   t.state = "Needs human";
   note(t, now, `needs human (${n.kind}): ${n.ask}`);
@@ -172,9 +185,13 @@ export function decide(t: Ticket, index: number, now: number): Option {
     t.claim.heartbeatAt = now;
     t.claim.nudgedAt = null;
   } else t.claim = null;
+  // A worker that hit the same wall raises it again; only a human start may restart it.
+  if (t.claim === null && (o.to === "Ready" || (t.needsInRow ?? 0) >= 2)) t.parked = true;
   note(t, now, `human chose "${o.label}" -> ${o.to}`);
   return o;
 }
+
+export const held = (t: Ticket) => t.parked === true;
 
 /** A human mark, a merged code PR (infra PRs must be applied), a pushed commit or a posted Jira comment is final. */
 export function isFinal(o: Pick<Output, "kind" | "status" | "link">): boolean {
@@ -233,20 +250,18 @@ export function nextDispatches(b: Board): string[] {
   // One active ticket per repo: workers share the repo's working tree.
   const used = new Set(b.tickets.filter((t) => t.state === "Build" || t.state === "Verify").map((t) => t.repo));
   const ready = free
-    .filter((t) => t.state === "Ready")
+    .filter((t) => t.state === "Ready" && !held(t))
     .sort((x, y) => Number(y.rework) - Number(x.rework))
     .filter((t) => !used.has(t.repo) && used.add(t.repo))
     .slice(0, room);
-  return [...free.filter((t) => t.state === "Verify"), ...ready].map((t) => t.id);
+  return [...free.filter((t) => t.state === "Verify" && !held(t)), ...ready].map((t) => t.id);
 }
 
-/** Human-only actions. A terminal (no thread) may do all; the Foreman thread may only relay decide and mark; no thread may change the Foreman. */
-export function checkHuman(action: "foreman" | "decide", caller: string | undefined, foreman: string | null): void {
-  if (caller === undefined || (action === "decide" && caller === foreman)) return;
-  throw new Error(action === "foreman"
-    ? "Refused: only a terminal or the board can change or clear the Foreman. The plugin keeps one Foreman."
-    : "Only the human decides: run this from a terminal, the board, or the Foreman when the user says so.");
-}
+/** Human-only `bb factory` commands. Any thread can unset BB_THREAD_ID, so the CLI never counts as the human. */
+export const HUMAN_ONLY: Record<string, string> = {
+  decide: "Refused: answer on the Factory board.",
+  mark: "Refused: mark outputs on the Factory board.",
+};
 
 export type StallStep = "nudge" | "requeue" | "needs-human" | null;
 export const MAX_ATTEMPTS = 3;
@@ -303,6 +318,7 @@ export function serialStore(kv: { get<T>(k: string): Promise<T | undefined>; set
     for (const t of b.tickets) {
       t.outputs ??= []; // tickets from before outputs existed
       t.summary ??= null; // and from before summaries
+      if (t.needs && !t.needs.options.some((o) => o.to === "Dropped")) t.needs.options.push(DROP); // cards from before Drop
     }
     return b;
   };
