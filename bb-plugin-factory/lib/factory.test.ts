@@ -4,7 +4,7 @@ import { mkdtemp, mkdir, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { artifactIndex, stampAt } from "./stamp.ts";
-import { addBatch, addOutput, addPlanTickets, ticketKey, TICKET_MAX_BYTES, HUMAN_ONLY, MASKED, applyStall, archiveDue, proposePlan, startState, claim, decide, DROP, insideRoot, makeSummary, markOutput, nextDispatches, raiseNeeds, workerNeeds, reject, serialStore, setArchived, settle, stallAction, stallDue, heartbeat, NUDGE_GRACE_MS, submit, waitsOn, type Board, type Ticket } from "./factory.ts";
+import { addBatch, addOutput, addPlanTickets, ticketKey, TICKET_MAX_BYTES, MASKED, applyStall, archiveDue, proposePlan, startState, claim, decide, DROP, insideRoot, makeSummary, markOutput, nextDispatches, raiseNeeds, workerNeeds, reject, serialStore, setArchived, settle, stallAction, stallDue, heartbeat, NUDGE_GRACE_MS, submit, waitsOn, type Board, type Ticket } from "./factory.ts";
 
 const ticket = (): Ticket => ({
   id: "F-1", title: "t", body: "", jira: null, repo: "/r", projectId: "p", state: "Ready", claim: null,
@@ -60,8 +60,7 @@ test("gate: the newest run counts; a code ticket needs the repo check; research 
   assert.equal(submit(t, "b", "n", 5), "Verify");
 });
 
-test("decide and mark are human-only on the CLI", () => {
-  for (const c of ["decide", "mark"]) assert.match(HUMAN_ONLY[c], /Factory board/);
+test("MASKED catches masked checks", () => {
   assert.ok(MASKED.test("! npm test") && MASKED.test("npm test || true") && MASKED.test("node --test --test-name-pattern=x"));
   assert.ok(!MASKED.test("cd bb-plugin-factory && npm test && npx tsc --noEmit -p ."));
 });

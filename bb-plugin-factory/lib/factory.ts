@@ -341,12 +341,12 @@ export function waitsOn(t: Ticket): "Byron" | "others" | null {
 }
 
 /** A human marks an output final (applied, posted, accepted). */
-export function markOutput(t: Ticket, index: number, now: number): Output {
+export function markOutput(t: Ticket, index: number, now: number, by = "human"): Output {
   const o = t.outputs[index];
   if (o === undefined) throw new Error(`${t.id}: no output ${index + 1}.`);
   o.status = o.kind === "pr" ? "applied" : o.kind === "jira" ? "posted" : "accepted";
   o.final = true;
-  note(t, now, `human marked output ${index + 1} ${o.status}`);
+  note(t, now, `output ${index + 1} marked ${o.status} by ${by}`);
   settle(t, now);
   return o;
 }
@@ -373,11 +373,6 @@ export function nextDispatches(b: Board, pool = DEFAULT_POOL): string[] {
 }
 
 /** Human-only `bb factory` commands. Any thread can unset BB_THREAD_ID, so the CLI never counts as the human. */
-export const HUMAN_ONLY: Record<string, string> = {
-  decide: "Refused: answer on the Factory board.",
-  mark: "Refused: mark outputs on the Factory board.",
-};
-
 /** What the worker thread looks like now, read with the bb SDK. `prompt` is the text of a pending permission prompt. */
 export type Probe = { status: string; toolRunning: boolean; newestEventAt: number; prompt: string | null };
 export type StallAction = { step: "renew" | "nudge" | "park" | "needs-human"; reason: string; prompt?: string };

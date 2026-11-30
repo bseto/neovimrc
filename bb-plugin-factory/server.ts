@@ -8,7 +8,7 @@ import { basename, dirname, isAbsolute, join } from "node:path";
 import { defineRpcContract, type BbPluginApi, type ExperimentalPluginRpcHandlerContext } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import {
-  ACTIONS, activeCount, addBatch, DEFAULT_CHECK, isCode, MASKED, addOutput, addPlanTickets, docsProject, applyStall, archiveDue, NUDGE_GRACE_MS, type Probe, stallAction, stallDue, claim, decide, held, heartbeat, HUMAN_ONLY, insideRoot, isFinal, makeSummary, markOutput, DEFAULT_POOL, NEEDS_LIMIT, nextDispatches, OUTPUT_KINDS, proposePlan, raiseNeeds, workerNeeds, REASONS, reject, setArchived,
+  ACTIONS, activeCount, addBatch, DEFAULT_CHECK, isCode, MASKED, addOutput, addPlanTickets, docsProject, applyStall, archiveDue, NUDGE_GRACE_MS, type Probe, stallAction, stallDue, claim, decide, held, heartbeat, insideRoot, isFinal, makeSummary, markOutput, DEFAULT_POOL, NEEDS_LIMIT, nextDispatches, OUTPUT_KINDS, proposePlan, raiseNeeds, workerNeeds, REASONS, reject, setArchived,
   KINDS, serialStore, settle, STATES, startState, stationFor, submit, waitsOn,
   type Action, type BatchItem, type Board, type Evidence, type Kind, type Option, type Output, type Reason, type State, type Ticket,
 } from "./lib/factory.ts";
@@ -74,6 +74,8 @@ const NOTE_LINES = 10;
 const SELF = basename(import.meta.dirname) === "dist" ? dirname(import.meta.dirname) : import.meta.dirname;
 export const RELOAD_COMMAND = `bb plugin build ${SELF} && bb plugin reload factory`;
 type Note = { text: string; at: number };
+/** Who did a human-only action; ticket log lines name it. */
+type Actor = "board" | "Foreman" | "CoS";
 const text = (t: string) => [{ type: "text" as const, mentions: [], text: t }];
 
 const MAX_VIEW_FILE = 1024 * 1024;
@@ -350,7 +352,7 @@ export default async function plugin(bb: BbPluginApi) {
   }
 
   /** `human` is true only for the board's Start button; it alone restarts a held ticket. */
-  async function dispatch(id: string, human = false): Promise<string> {
+  async function dispatch(id: string, human = false, by?: Actor): Promise<string> {
     const pending = `pending-${randomUUID().slice(0, 8)}`;
     const { t, station, reuse } = await store.write((b) => {
       const t = b.tickets.find((x) => x.id === id.toUpperCase());
@@ -359,6 +361,7 @@ export default async function plugin(bb: BbPluginApi) {
       const blocked = stationFor(t) === "verify" ? [] : blockedBy(t, b.tickets);
       if (blocked.length) throw new Error(`${t.id} is blocked by ${blocked.join(", ")}. It starts when they are Done.`);
       if (human) { t.parked = false; t.needsInRow = 0; }
+      if (by) t.log.push({ at: Date.now(), text: `dispatched by ${by}` });
       const reuse = stationFor(t) === "build" && t.rework ? t.builderThreadId : null;
       const station = claim(t, reuse ?? pending, Date.now());
       return { t: structuredClone(t), station, reuse };
@@ -456,7 +459,7 @@ export default async function plugin(bb: BbPluginApi) {
   }
 
   /** Changes the given fields of a ticket that no worker holds; an empty jira clears it. */
-  async function editTicket(id: string, f: Edit): Promise<Ticket> {
+  async function editTicket(id: string, f: Edit, by: Actor): Promise<Ticket> {
     if (f.title !== undefined && f.title.trim() === "") throw new Error("The title cannot be empty.");
     const repo = f.repo === undefined ? undefined : await checkRepo(f.repo);
     const dependsOn = f.dependsOn === undefined ? undefined : parseDeps(f.dependsOn);
@@ -470,28 +473,29 @@ export default async function plugin(bb: BbPluginApi) {
       const changed = (Object.keys(next) as (keyof typeof next)[]).filter((k) => next[k] !== undefined && (k === "dependsOn" ? !same(next[k], t[k]) : next[k] !== t[k]));
       if (changed.length === 0) throw new Error(`Nothing to change on ${t.id}.`);
       Object.assign(t, Object.fromEntries(changed.map((k) => [k, next[k]])));
-      t.log.push({ at: Date.now(), text: `edited: ${changed.join(", ")}` });
+      t.log.push({ at: Date.now(), text: `edited: ${changed.join(", ")} by ${by}` });
       return structuredClone(t);
     });
   }
 
   /** An option's action runs first (reload builds before the answer applies); a start runs after it. */
-  async function decideAndTell(id: string, index: number) {
+  async function decideAndTell(id: string, index: number, by: Actor) {
     const action: Action | undefined = (await store.read()).tickets.find((x) => x.id === id.toUpperCase())?.needs?.options[index]?.action;
     if (action === "reload-plugin") await buildSelf();
-    const t = await answer(id, index);
+    const t = await answer(id, index, by);
     if ((action === "start-ticket" || action === "retry-station") && t.claim === null) await dispatch(t.id, true);
     if (action === "reload-plugin") reloadSoon();
     return t;
   }
 
-  async function answer(id: string, index: number) {
+  async function answer(id: string, index: number, by: Actor) {
     let holder: string | null = null;
     const { o, t } = await store.write((b) => {
       const t = b.tickets.find((x) => x.id === id.toUpperCase());
       if (t === undefined) throw new Error(`No ticket ${id}.`);
       holder = t.claim?.threadId ?? null;
       const o = decide(t, index, Date.now());
+      t.log.push({ at: Date.now(), text: `decided "${o.label}" by ${by}` });
       if (o.to === "Done" && t.plan) addPlanTickets(b, t, Date.now()); // approval: items become Ready tickets
       return { o, t: structuredClone(t) };
     });
@@ -645,15 +649,23 @@ export default async function plugin(bb: BbPluginApi) {
     foremanBrief = briefOf(b);
   }
 
-  // The SDK tells only "plugin" from "client"; the app, the bb CLI and agents are all "client", so this blocks other plugins only.
-  // shortcut: an agent can still POST to this local RPC route; move human actions to bb.ui.requestInput if that matters.
-  const human = (ctx: ExperimentalPluginRpcHandlerContext) => {
-    if (ctx.experimental_caller.kind !== "client") throw new Error("Refused: only the Factory board does this.");
+  /** Who may do a human-only action: the board (an RPC from a client), the Foreman or the CoS thread (the CLI). */
+  const actor = async (ctx: { threadId?: string; experimental_caller?: ExperimentalPluginRpcHandlerContext["experimental_caller"] }, what: string): Promise<Actor> => {
+    // An RPC call carries no thread id; the SDK tells only "plugin" from "client" (the app, the bb CLI, agents).
+    // shortcut: a same-user agent that drops its thread id looks like the board; no plugin check can stop that (see F-47 report)
+    if (ctx.threadId === undefined && ctx.experimental_caller?.kind === "client") return "board";
+    if (ctx.threadId !== undefined && ctx.threadId === (await getForeman())) return "Foreman";
+    if (ctx.threadId !== undefined && ctx.threadId === (await getCos())) return "CoS";
+    throw new Error(`Refused: only the Factory board, the Foreman or the Chief of Staff can ${what}.`);
   };
+  const archiveBy = (id: string, archived: boolean, by: Actor) =>
+    store.ticket(id, (t) => { const to = setArchived(t, archived, Date.now()); t.log.push({ at: Date.now(), text: `${archived ? "archive" : "unarchive"} by ${by}` }); return to; }); // not "archived ...": archivedFrom reads that line
+  const markBy = (id: string, index: number, by: Actor) =>
+    store.ticket(id, (t) => (markOutput(t, index, Date.now(), by), t.state));
   bb.rpc.register(rpcContract, {
     state,
-    dispatch: async ({ id }, ctx) => (human(ctx), { threadId: await dispatch(id, true) }),
-    decide: async ({ id, index }, ctx) => (human(ctx), { state: (await decideAndTell(id, index)).state }),
+    dispatch: async ({ id }, ctx) => ({ threadId: await dispatch(id, true, await actor(ctx, "dispatch")) }),
+    decide: async ({ id, index }, ctx) => ({ state: (await decideAndTell(id, index, await actor(ctx, "decide"))).state }),
     evidence_log: async ({ id, evidenceId }) => {
       const e = (await store.read()).tickets.find((t) => t.id === id)?.evidence.find((x) => x.id === evidenceId);
       if (e === undefined) throw new Error("No such evidence.");
@@ -667,19 +679,19 @@ export default async function plugin(bb: BbPluginApi) {
       if (t === undefined || o === undefined) throw new Error("No such output.");
       return o.kind === "commit" ? showCommit(t.repo, o.link) : readOutputFile(t.repo, join(SELF, docsProject(t.repo), "docs"), o.link);
     },
-    set_model: async (a, ctx) => (human(ctx), await setModel(a), { ok: true }),
+    set_model: async (a, ctx) => (await actor(ctx, "set models"), await setModel(a), { ok: true }),
     foreman_open: async () => ({ threadId: await ensureForeman() }),
-    handoff: async (_, ctx) => (human(ctx), { threadId: await handoffForeman() }),
+    handoff: async (_, ctx) => (await actor(ctx, "hand off the Foreman"), { threadId: await handoffForeman() }),
     reload: async (_, ctx) => {
-      human(ctx);
+      await actor(ctx, "reload");
       await buildSelf();
       reloadSoon();
       return { ok: true };
     },
-    set_pool: async ({ size }, ctx) => (human(ctx), { size: await setPool(size) }),
-    archive: async ({ id, archived }, ctx) => (human(ctx), { state: await store.ticket(id, (t) => setArchived(t, archived, Date.now())) }),
-    mark: async ({ id, index }, ctx) => (human(ctx), { state: await store.ticket(id, (t) => (markOutput(t, index, Date.now()), t.state)) }),
-    edit: async ({ id, ...f }, ctx) => (human(ctx), { state: (await editTicket(id, f)).state }),
+    set_pool: async ({ size }, ctx) => (await actor(ctx, "set the pool"), { size: await setPool(size) }),
+    archive: async ({ id, archived }, ctx) => ({ state: await archiveBy(id, archived, await actor(ctx, "archive")) }),
+    mark: async ({ id, index }, ctx) => ({ state: await markBy(id, index, await actor(ctx, "mark")) }),
+    edit: async ({ id, ...f }, ctx) => ({ state: (await editTicket(id, f, await actor(ctx, "edit"))).state }),
   });
 
   // Heartbeat: any event on a claim holder's thread renews its lease (written at most every 30s).
@@ -764,6 +776,8 @@ export default async function plugin(bb: BbPluginApi) {
       { name: "output", summary: "Record what the ticket made", usage: `bb factory output <id> <${OUTPUT_KINDS.join("|")}> [<link>] [--reason <text>]` },
       { name: "plan", summary: "Add a Plan ticket for a Jira key", usage: "bb factory plan <JIRA-KEY> --repo <path> [--body <text>]" },
       { name: "propose", summary: "Plan worker: propose the breakdown", usage: "bb factory propose <id> --item <json>..." },
+      { name: "decide", summary: "Foreman and Chief of Staff only: answer a Needs human card", usage: "bb factory decide <id> <option number>" },
+      { name: "mark", summary: "Foreman and Chief of Staff only: mark an output final", usage: "bb factory mark <id> <output number>" },
       { name: "archive", summary: "Foreman and Chief of Staff only: hide a Done or Dropped ticket", usage: "bb factory archive <id>" },
       { name: "unarchive", summary: "Foreman and Chief of Staff only: bring an Archived ticket back", usage: "bb factory unarchive <id>" },
       { name: "pool", summary: "Show or set the pool size (max active workers)", usage: "bb factory pool [<n>]" },
@@ -867,12 +881,13 @@ export default async function plugin(bb: BbPluginApi) {
             const names = ["title", "body", "repo", "jira"] as const;
             const f = flags(args, [...names, "depends"]);
             if (f.rest.length) break;
-            const t = await editTicket(id, { ...Object.fromEntries(names.flatMap((n) => (f.all(n).length ? [[n, f.one(n)]] : []))), ...(f.all("depends").length ? { dependsOn: parseDeps(f.one("depends")) } : {}) });
+            const by = await actor(ctx, "edit");
+            const t = await editTicket(id, { ...Object.fromEntries(names.flatMap((n) => (f.all(n).length ? [[n, f.one(n)]] : []))), ...(f.all("depends").length ? { dependsOn: parseDeps(f.one("depends")) } : {}) }, by);
             return ok(t, `Edited ${line(t, now)}`);
           }
           case "dispatch": {
             if (!id) break;
-            const threadId = await dispatch(id);
+            const threadId = await dispatch(id, false, await actor(ctx, "dispatch"));
             return ok({ threadId }, `${id.toUpperCase()} dispatched to ${threadId}`);
           }
           case "evidence": {
@@ -940,22 +955,21 @@ export default async function plugin(bb: BbPluginApi) {
             return ok(o, `${id.toUpperCase()} output ${o.kind} recorded (${o.status}${o.final ? ", final" : ", the plugin tracks it"}).`);
           }
           case "decide":
-          case "mark":
-            return { exitCode: 1, stderr: HUMAN_ONLY[command] };
+          case "mark": {
+            const n = Number(args[0]); // 1-based, as "bb factory show" numbers options and outputs
+            if (!id || !Number.isInteger(n) || n < 1 || args.length > 1) break;
+            const by = await actor(ctx, command);
+            const to = command === "decide" ? (await decideAndTell(id, n - 1, by)).state : await markBy(id, n - 1, by);
+            return ok({ state: to }, `${id.toUpperCase()} -> ${to}`);
+          }
           case "archive":
           case "unarchive": {
             if (!id) break;
-            const by = ctx.threadId === undefined ? null : ctx.threadId === (await getForeman()) ? "Foreman" : ctx.threadId === (await getCos()) ? "CoS" : null;
-            if (by === null) return { exitCode: 1, stderr: `Refused: only the Foreman or the Chief of Staff thread can ${command}. Others use the Factory board.` };
-            const to = await store.ticket(id, (t) => {
-              const to = setArchived(t, command === "archive", now);
-              t.log.push({ at: now, text: `${command}d by ${by}` });
-              return to;
-            });
+            const to = await archiveBy(id, command === "archive", await actor(ctx, command));
             return ok({ state: to }, `${id.toUpperCase()} -> ${to}`);
           }
           case "pool": {
-            if (id) await setPool(Number(id));
+            if (id) { await actor(ctx, "set the pool"); await setPool(Number(id)); }
             return ok({ pool }, `Pool size ${pool}: at most ${pool} active workers; extra Ready tickets wait.`);
           }
           case "note": {

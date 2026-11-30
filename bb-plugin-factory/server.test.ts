@@ -1,4 +1,4 @@
-// CLI vs board: human-only actions work only through the board RPC.
+// Human-only actions: the board RPC, the Foreman and the CoS thread may act; plugins and other threads are refused.
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createFakePluginHost } from "@get-bb/plugin-sdk/testing";
@@ -38,16 +38,37 @@ async function host() {
   return { harness, run, bb, kv: bb.storage.kv, board: async () => (await readBoard(bb.storage.kv)).tickets[0] };
 }
 
-test("CLI decide and mark are refused with no thread id and from the Foreman", async () => {
+test("CLI decide, mark, dispatch, edit and pool: refused with no thread id and from a worker; the Foreman decides", async () => {
   const { run, board } = await host();
-  for (const ctx of [{}, { threadId: "fore" }, { threadId: "w" }]) {
-    const d = await run(["decide", "F-1", "1"], ctx);
-    assert.equal(d.exitCode, 1);
-    assert.match(d.stderr ?? "", /Factory board/);
-    assert.match((await run(["mark", "F-1", "1"], ctx)).stderr ?? "", /Factory board/);
-    assert.match((await run(["foreman", "--clear"], ctx)).stderr ?? "", /Factory board/);
+  for (const ctx of [{}, { threadId: "w" }]) {
+    for (const argv of [["decide", "F-1", "1"], ["mark", "F-1", "1"], ["dispatch", "F-1"], ["edit", "F-1", "--title", "x"], ["pool", "3"]]) {
+      const r = await run(argv, ctx);
+      assert.equal(r.exitCode, 1, argv.join(" "));
+      assert.match(r.stderr ?? "", /Refused: only the Factory board, the Foreman or the Chief of Staff/);
+    }
   }
+  for (const ctx of [{}, { threadId: "fore" }, { threadId: "w" }]) assert.match((await run(["foreman", "--clear"], ctx)).stderr ?? "", /Factory board/);
   assert.equal((await board()).state, "Needs human");
+  assert.match((await run(["decide", "F-1", "0"], { threadId: "fore" })).stderr ?? "", /usage|bb factory/i);
+  const d = await run(["decide", "F-1", "1"], { threadId: "fore" });
+  assert.equal(d.exitCode, 0, d.stderr);
+  assert.equal((await board()).state, "Build");
+  assert.equal((await board()).log.at(-1)?.text, 'decided "A" by Foreman');
+});
+
+test("the board RPC is the board actor; a plugin caller is refused; the log names the actor", async () => {
+  const { harness, run, bb, board } = await host();
+  const plugin = { experimental_caller: { kind: "plugin", pluginId: "x" } } as const;
+  for (const [m, input] of [["decide", { id: "F-1", index: 0 }], ["dispatch", { id: "F-1" }], ["set_pool", { size: 3 }], ["mark", { id: "F-1", index: 0 }]] as const) {
+    await assert.rejects(harness.behavior.callRpc(m, input, plugin), /Refused: only the Factory board/);
+  }
+  assert.deepEqual(await harness.behavior.callRpc("decide", { id: "F-1", index: 0 }), { state: "Build" });
+  assert.equal((await board()).log.at(-1)?.text, 'decided "A" by board');
+  const t = await board();
+  Object.assign(t, { state: "Shipping", claim: null, outputs: [{ kind: "commit", link: "abc", status: "committed", final: false }] });
+  await bb.storage.kv.set("board", { nextId: 2, tickets: [t] } satisfies Board);
+  await run(["mark", "F-1", "1"], { threadId: "cos" });
+  assert.ok((await board()).log.some((e) => /^output 1 marked accepted by CoS$/.test(e.text)), JSON.stringify((await board()).log));
 });
 
 test("board RPC decide works; Drop goes to Dropped", async () => {
@@ -70,7 +91,7 @@ test("the Foreman and the CoS thread can archive and unarchive; the log names th
     assert.equal((await board()).state, "Archived");
     assert.equal((await run(["unarchive", "F-1"], { threadId })).exitCode, 0);
     assert.equal((await board()).state, "Done");
-    assert.deepEqual((await board()).log.slice(-4).filter((e) => e.text.endsWith(who)).map((e) => e.text), [`archived by ${who}`, `unarchived by ${who}`]);
+    assert.deepEqual((await board()).log.slice(-4).filter((e) => e.text.endsWith(who)).map((e) => e.text), [`archive by ${who}`, `unarchive by ${who}`]);
   }
 });
 
@@ -148,6 +169,10 @@ test("a Dropped ticket archives and returns to Dropped; workers are refused", as
   assert.equal((await board()).state, "Archived");
   await harness.behavior.callRpc("archive", { id: "F-1", archived: false });
   assert.equal((await board()).state, "Dropped");
+  // The actor line must not hide "archived from Dropped" (archivedFrom reads the newest "archived" line).
+  await run(["archive", "F-1"], { threadId: "fore" });
+  await run(["unarchive", "F-1"], { threadId: "fore" });
+  assert.equal((await board()).state, "Dropped");
 });
 
 test("edit: refused while claimed, by the CLI and the board", async () => {
@@ -166,17 +191,17 @@ test("edit: validates repo and changes an unclaimed Ready ticket", async () => {
   const dir = await mkdtemp(join(tmpdir(), "factory-edit-"));
   const file = join(dir, "f");
   await writeFile(file, "");
-  assert.match((await run(["edit", "F-1", "--repo", "rel/path"], {})).stderr ?? "", /absolute/);
-  assert.match((await run(["edit", "F-1", "--repo", file], {})).stderr ?? "", /not a directory/);
-  assert.match((await run(["edit", "F-1", "--repo", join(dir, "missing")], {})).stderr ?? "", /ENOENT/);
+  assert.match((await run(["edit", "F-1", "--repo", "rel/path"], { threadId: "fore" })).stderr ?? "", /absolute/);
+  assert.match((await run(["edit", "F-1", "--repo", file], { threadId: "fore" })).stderr ?? "", /not a directory/);
+  assert.match((await run(["edit", "F-1", "--repo", join(dir, "missing")], { threadId: "fore" })).stderr ?? "", /ENOENT/);
   const r = await run(["edit", "F-1", "--title", "New", "--jira", "DB-1", "--repo", dir], { threadId: "fore" });
   assert.equal(r.exitCode, 0, r.stderr);
   let t = await board();
   assert.deepEqual([t.title, t.jira, t.repo], ["New", "DB-1", await realpath(dir)]);
-  assert.equal(t.log.at(-1)?.text, "edited: title, repo, jira");
+  assert.equal(t.log.at(-1)?.text, "edited: title, repo, jira by Foreman");
   assert.deepEqual(await harness.behavior.callRpc("edit", { id: "F-1", title: "New", body: "b", repo: dir, jira: "" }), { state: "Ready" });
   t = await board();
-  assert.deepEqual([t.body, t.jira, t.log.at(-1)?.text], ["b", null, "edited: body, jira"]);
+  assert.deepEqual([t.body, t.jira, t.log.at(-1)?.text], ["b", null, "edited: body, jira by board"]);
   await assert.rejects(harness.behavior.callRpc("edit", { id: "F-1", title: "New" }, { experimental_caller: { kind: "plugin", pluginId: "x" } }), /board/);
 });
 
@@ -284,9 +309,9 @@ test("deps: add --depends, edit refuses a cycle, dispatch refuses a blocked tick
   assert.match((await run(["add", "x", "--repo", "/tmp", "--depends", "F-9"], { projectId: "p" })).stderr ?? "", /no ticket F-9/);
   const a = await run(["add", "x", "--repo", "/tmp", "--depends", "f-1", "--json"], { projectId: "p" });
   const id = JSON.parse(a.stdout!).id as string;
-  assert.match((await run(["edit", "F-1", "--depends", id], {})).stderr ?? "", new RegExp(`cycle F-1 -> ${id} -> F-1`));
-  assert.match((await run(["edit", "F-1", "--depends", "F-1"], {})).stderr ?? "", /itself/);
-  assert.match((await run(["dispatch", id], {})).stderr ?? "", /blocked by F-1/);
+  assert.match((await run(["edit", "F-1", "--depends", id], { threadId: "fore" })).stderr ?? "", new RegExp(`cycle F-1 -> ${id} -> F-1`));
+  assert.match((await run(["edit", "F-1", "--depends", "F-1"], { threadId: "fore" })).stderr ?? "", /itself/);
+  assert.match((await run(["dispatch", id], { threadId: "fore" })).stderr ?? "", /blocked by F-1/);
   assert.match((await run(["list"], {})).stdout ?? "", /blocked by F-1/);
   assert.match((await run(["graph", id], {})).stdout ?? "", new RegExp(`\\[ \\] ${id} Ready\\n  \\[ \\] F-1 Ready`));
   const bad = await run(["batch", "--item", '{"key":"a","title":"A","repo":"/tmp"}', "--item", '{"key":"b","title":"B","repo":"/tmp","dependsOn":["b"]}'], { projectId: "p" });
