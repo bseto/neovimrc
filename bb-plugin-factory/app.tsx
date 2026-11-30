@@ -854,6 +854,7 @@ function StickyTimeline({ threadId }: { threadId: string }) {
   );
 }
 
+const DRAFT_ASK = "Draft the items for this plan now with `bb factory draft`. I will review them on the board.";
 const PROMPTS = ["Split this into smaller tickets", "Why this approach?", "Tighten the acceptance criteria"];
 const PART_LABEL = { title: "title", body: "description", acceptance: "criteria", dependsOn: "depends on" } as const;
 const lines = (v: unknown) => (Array.isArray(v) ? v : String(v ?? "").split("\n")).filter((x) => x !== "");
@@ -913,12 +914,12 @@ function AgentPanel({ t, s, plan, act, rpc, report, refetch }: { t: Ticket; s: F
   const shipping = to === null && !showPlanner && t.state === "Shipping";
   const now = Date.now();
   const station = worker?.station;
-  const send = (e: FormEvent) => {
-    e.preventDefault();
-    if (to === null || !text.trim()) return;
+  const post = (msg: string, after?: () => void) => {
+    if (to === null || !msg.trim()) return;
     setSending(true);
-    rpc.call("chat", { id: t.id, to, text }).then(() => { setText(""); refetch(); }, report).finally(() => setSending(false));
+    rpc.call("chat", { id: t.id, to, text: msg }).then(() => { after?.(); refetch(); }, report).finally(() => setSending(false));
   };
+  const send = (e: FormEvent) => { e.preventDefault(); post(text, () => setText("")); };
   const status = threadId ? s.threads[threadId]?.status ?? "starting" : null;
   const head = to === "worker" && station
     ? { name: `${STAGE_LABEL[station]} worker`, color: `var(--fx-${station})`, sub: `${chip(resolve(s.models, t, station))} · ${status} · holds the ticket for ${ago(now - worker!.since)}` }
@@ -964,6 +965,7 @@ function AgentPanel({ t, s, plan, act, rpc, report, refetch }: { t: Ticket; s: F
       ) : null}
       {to === "planner" ? (
         <div className="flex shrink-0 flex-wrap gap-2 border-t border-border px-3 pt-3">
+          {t.state === "Plan" ? <button type="button" disabled={sending} className="border px-2 py-1 text-[11px] font-semibold hover:bg-state-hover disabled:opacity-50" style={{ borderColor: "var(--fx-plan)", color: "var(--fx-plan)" }} onClick={() => post(DRAFT_ASK)}>Draft items</button> : null}
           {PROMPTS.map((q) => <button key={q} type="button" className="border border-input px-2 py-1 text-[11px] hover:bg-state-hover" onClick={() => { setText(q); input.current?.focus(); }}>{q}</button>)}
         </div>
       ) : null}
