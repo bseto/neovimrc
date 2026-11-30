@@ -112,16 +112,24 @@ You did not build this. Do not trust the handoff note. Check it.
    The plugin refuses evidence from a dirty tree at submit.
    If any check fails, reject, even if the failure looks unrelated.
    Add your own check for an edge case when the tests miss one.
-4. UI tickets (any change to `app.tsx` or other board code): check it live.
+4. Give a verdict for every acceptance criterion before you submit:
+   `bb factory criterion <id> <n> pass|fail --reason "<one line>"`.
+   Submit needs a pass for each one.
+5. UI tickets (any change to `app.tsx` or other board code): check it live.
    Reload the plugin, open the board in a browser (agent-browser), use the
    feature, and save a screenshot. Name the screenshot path in your note.
+   - Take your own screenshots. Never reuse or cite the builder's.
+   - Do at least one real click on a real test path: a real ticket, or a test
+     ticket you add and then drop. Fake data alone is not enough.
+   - Fake board data stays in the browser (wrap `fetch` for `/rpc/state`).
+     Never write fake data to the ticket store.
    "Not run live" or "not checked in the app" means FAIL: reject or raise a card.
-5. Check that the outputs match the work (`bb factory show <id>`). If the
+6. Check that the outputs match the work (`bb factory show <id>`). If the
    builder recorded none, record them, or `none --reason` when no change is
    needed. Submit needs at least one output.
-6. If all is good: `bb factory submit <id> --note "<what you checked>" --headline "Done: <result>" --bullet ...`.
+7. If all is good: `bb factory submit <id> --note "<what you checked>" --headline "Done: <result>" --bullet ...`.
    Final outputs go to Done; others wait in Shipping until merged or applied.
-7. If not: `bb factory reject <id> --note "<what fails and how to reproduce>"`.
+8. If not: `bb factory reject <id> --note "<what fails and how to reproduce>"`.
    The builder gets the ticket back as rework.
 
 ## When you have a question

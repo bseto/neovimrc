@@ -15,7 +15,7 @@ import {
 } from "./lib/factory.ts";
 import { assertReadOnlyGh, readPr, watchPr, type PrRead } from "./lib/shipping.ts";
 import { blockedBy, checkDeps, graphText, parseDeps } from "./lib/deps.ts";
-import { applySetting, chip, DEFAULT_MODELS, designOf, repoTagOf, resolve, STAGES, type ModelSettings, type Stage } from "./lib/models.ts";
+import { applySetting, chip, DEFAULT_MODELS, designOf, migrateVerifyModel, repoTagOf, resolve, STAGES, type ModelSettings, type Stage } from "./lib/models.ts";
 
 export type { Board, Evidence, ModelSettings, Output, Ticket };
 export type FactoryState = {
@@ -291,6 +291,10 @@ export default async function plugin(bb: BbPluginApi) {
   };
 
   let models: ModelSettings = (await bb.storage.kv.get<ModelSettings>("modelSettings")) ?? structuredClone(DEFAULT_MODELS);
+  if (!(await bb.storage.kv.get<boolean>("migratedVerifyOpus"))) { // runs once, so a later human choice of Sonnet stays
+    if (migrateVerifyModel(models)) { await bb.storage.kv.set("modelSettings", models); bb.log.info("models: verify column default changed from Sonnet 5.5 (same as build) to Opus 5.5"); }
+    await bb.storage.kv.set("migratedVerifyOpus", true);
+  }
   const setModel = async (a: z.infer<typeof rpcContract.set_model.input>, by: Actor) => {
     if (a.scope === "ticket") await store.ticket(a.key, (t) => {
       const before = t.models?.[a.stage]?.[a.field] ?? "inherit";

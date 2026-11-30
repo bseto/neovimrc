@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { applySetting, chip, DEFAULT_MODELS, modelLabel, repoTagOf, resolve, type ModelSettings } from "./models.ts";
+import { applySetting, chip, DEFAULT_MODELS, migrateVerifyModel, modelLabel, repoTagOf, resolve, type ModelSettings } from "./models.ts";
 
 const cfg = (): ModelSettings => structuredClone(DEFAULT_MODELS);
 const t = { repo: "/x/elastic-consumer", projectTag: "backfill-v2" };
@@ -32,7 +32,28 @@ test("a project setting does not leak to a ticket without that project, or to an
 test("stages resolve apart", () => {
   const c = cfg();
   c.repos["elastic-consumer"] = { build: { model: "claude-opus-5-5" } };
-  assert.equal(resolve(c, t, "verify").model, "claude-sonnet-5-5");
+  assert.equal(resolve(c, t, "verify").model, "claude-opus-5-5");
+});
+
+test("default settings give build and verify different models", () => {
+  assert.notEqual(resolve(cfg(), t, "build").model, resolve(cfg(), t, "verify").model);
+});
+
+test("migration moves a stored verify Sonnet (same as build) to Opus once; other choices stay", () => {
+  const c = cfg();
+  c.column.verify.model = "claude-sonnet-5-5";
+  assert.equal(migrateVerifyModel(c), true);
+  assert.equal(c.column.verify.model, "claude-opus-5-5");
+  assert.equal(migrateVerifyModel(c), false);
+  const h = cfg();
+  h.column.verify.model = "claude-haiku-5-5";
+  assert.equal(migrateVerifyModel(h), false);
+  assert.equal(h.column.verify.model, "claude-haiku-5-5");
+  const o = cfg();
+  o.column.build.model = "claude-opus-5-5";
+  o.column.verify.model = "claude-sonnet-5-5"; // differs from build: a real choice
+  assert.equal(migrateVerifyModel(o), false);
+  assert.equal(o.column.verify.model, "claude-sonnet-5-5");
 });
 
 test("repo tag falls back to the repo folder name; an explicit tag wins", () => {

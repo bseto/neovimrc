@@ -22,12 +22,19 @@ export const DEFAULT_MODELS: ModelSettings = {
   column: {
     plan: { model: "claude-opus-5-5", effort: "high" },
     build: { model: "claude-sonnet-5-5", effort: "medium" },
-    verify: { model: "claude-sonnet-5-5", effort: "medium" },
+    verify: { model: "claude-opus-5-5", effort: "medium" }, // a different model from build checks more independently
     ship: { model: "claude-haiku-5-5", effort: "low" },
   },
   repos: {},
   projects: {},
 };
+/** One-time fix for settings stored before verify defaulted to Opus: verify Sonnet that only mirrors build becomes Opus. Returns true when it changed cfg. */
+export function migrateVerifyModel(cfg: ModelSettings): boolean {
+  const { build, verify } = cfg.column;
+  if (verify.model !== "claude-sonnet-5-5" || build.model !== verify.model) return false;
+  verify.model = "claude-opus-5-5";
+  return true;
+}
 export type Source = "ticket" | "project" | "repo" | "column";
 export type Resolved = { model: string; effort: Effort; from: { model: Source; effort: Source } };
 type Tagged = { repo: string; repoTag?: string; projectTag?: string; models?: Stages };
