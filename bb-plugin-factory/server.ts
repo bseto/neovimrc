@@ -285,6 +285,7 @@ export default async function plugin(bb: BbPluginApi) {
 
   const briefOf = (b: Board) => [
     "# Factory board (injected at session start; `bb factory list` is live)",
+    "You act on Byron's word for any board action: decide, mark, archive, unarchive, move, priority. After each action, tell Byron in one line what you did.",
     ...b.tickets.filter((t) => t.state !== "Done" && t.state !== "Archived" && t.state !== "Dropped").map((t) => line(t, Date.now())),
     `Done: ${b.tickets.filter((t) => t.state === "Done").length} tickets. Archived: ${b.tickets.filter((t) => t.state === "Archived").length}. Dropped: ${b.tickets.filter((t) => t.state === "Dropped").length}.`,
   ].join("\n");
