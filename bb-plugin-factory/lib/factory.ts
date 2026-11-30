@@ -569,22 +569,37 @@ export function settlePlans(b: Board, now: number): string[] {
 /** Workers that hold a slot: claimed Plan, Build or Verify tickets, and claimed tickets paused in Needs human. */
 export const activeCount = (b: Board) => b.tickets.filter((t) => t.claim !== null && (t.state === "Plan" || t.state === "Build" || t.state === "Verify" || t.state === "Needs human")).length;
 
-/** Tickets to start now: free Plan and Verify tickets, then Ready ones (rework first, one per repo with no active ticket), never more than `pool` active workers in all; no new Ready starts while Needs human is full. */
-export function nextDispatches(b: Board, pool = DEFAULT_POOL): string[] {
-  const free = b.tickets.filter((t) => t.claim === null);
-  const active = activeCount(b);
-  const full = b.tickets.filter((t) => t.state === "Needs human").length >= NEEDS_LIMIT;
-  const room = Math.max(0, pool - active);
+/** Shared start rules for Ready tickets: skip held and blocked, rework first then board order, one active code or doc ticket per repo. */
+function readyQueue(b: Board) {
   // One active code or doc ticket per repo: workers share the repo's working tree. Research, review and plan do not lock it.
   const used = new Set(b.tickets.filter((t) => locksRepo(t) && (t.state === "Build" || t.state === "Verify" || (t.state === "Needs human" && t.claim !== null))).map((t) => t.repo));
   const go = (t: Ticket) => !held(t) && blockedBy(t, b.tickets).length === 0;
-  const mid = free.filter((t) => t.state === "Verify" && go(t)).slice(0, room); // Plan tickets get a planner instead (plannersDue)
-  const ready = free
-    .filter((t) => t.state === "Ready" && go(t))
-    .sort((x, y) => Number(y.rework) - Number(x.rework)) // stable: equal tickets keep board order, which "bb factory priority" sets
-    .filter((t) => !locksRepo(t) || (!used.has(t.repo) && used.add(t.repo)))
-    .slice(0, full ? 0 : room - mid.length);
+  const all = b.tickets.filter((t) => t.claim === null && t.state === "Ready");
+  const open = all
+    .filter(go)
+    .sort((x, y) => Number(y.rework) - Number(x.rework)); // stable: equal tickets keep board order, which "bb factory priority" sets
+  const startable = open.filter((t) => !locksRepo(t) || (!used.has(t.repo) && used.add(t.repo)));
+  const full = b.tickets.filter((t) => t.state === "Needs human").length >= NEEDS_LIMIT;
+  return { go, all, open, startable, full };
+}
+
+/** Tickets to start now: free Plan and Verify tickets, then Ready ones (rework first, one per repo with no active ticket), never more than `pool` active workers in all; no new Ready starts while Needs human is full. */
+export function nextDispatches(b: Board, pool = DEFAULT_POOL): string[] {
+  const q = readyQueue(b);
+  const room = Math.max(0, pool - activeCount(b));
+  const mid = b.tickets.filter((t) => t.claim === null && t.state === "Verify" && q.go(t)).slice(0, room); // Plan tickets get a planner instead (plannersDue)
+  const ready = q.startable.slice(0, q.full ? 0 : room - mid.length);
   return [...mid, ...ready].map((t) => t.id);
+}
+
+export type NextPullWhy = "Starts now" | "Waits for a free slot" | "Waits: Needs human is full" | "Waits for the repo lock" | "All blocked" | "Nothing ready";
+/** The Ready ticket dispatch would start next if a slot were free, and why it has not started yet (or why none can). */
+export function nextPull(b: Board, pool = DEFAULT_POOL): { id: string | null; why: NextPullWhy } {
+  const q = readyQueue(b);
+  const t = q.startable[0];
+  if (!t) return { id: null, why: q.all.length === 0 ? "Nothing ready" : q.open.length === 0 ? "All blocked" : "Waits for the repo lock" };
+  if (q.full) return { id: t.id, why: "Waits: Needs human is full" };
+  return { id: t.id, why: nextDispatches(b, pool).includes(t.id) ? "Starts now" : "Waits for a free slot" };
 }
 
 /** What the worker thread looks like now, read with the bb SDK. `prompt` is the text of a pending permission prompt. */

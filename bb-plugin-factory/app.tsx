@@ -341,7 +341,7 @@ function TicketCard({ t, s, now, act, openTicket }: { t: Ticket; s: FactoryState
         {t.state === "Done" && commitOf(t) ? <span className="fx-mono bg-secondary px-1.5 py-0.5" style={{ color: "var(--cos-ac)" }} title="Commit">{commitOf(t)}</span> : null}
         {Object.keys(t.models ?? {}).map((st) => <span key={st} className="border border-dashed px-1.5 py-0.5" style={{ color: "var(--cos-ac)", borderColor: "var(--cos-ac)" }}>Override: {STAGE_LABEL[st as Stage] ?? st}</span>)}
         {stage ? <span className="text-muted-foreground" title="Resolved: ticket > project > repo > column">{chip(resolve(s.models, t, stage))}</span> : null}
-        {t.id === s.tickets.find((x) => x.state === "Ready" && !blockedBy(x, s.tickets).length)?.id ? <span className="border px-1.5 py-0.5" style={{ color: "var(--cos-ac)", borderColor: "var(--cos-ac)" }} title="The next ticket a free slot pulls">Next</span> : null}
+        {t.id === s.nextPull.id ? <span className="border px-1.5 py-0.5" style={{ color: "var(--cos-ac)", borderColor: "var(--cos-ac)" }} title="The next ticket a free slot pulls">Next</span> : null}
         {(t.state === "Plan" || t.state === "Ready") && blockedBy(t, s.tickets).length ? (
           <span className="border px-1.5 py-0.5" style={{ color: "var(--fx-needs)", borderColor: "var(--fx-needs)" }} title="Starts when these are Done">
             Blocked by{" "}
@@ -707,7 +707,7 @@ function FloorView({ s, now, rpc, report, refetch }: { s: FactoryState; now: num
   const [panel, setPanel] = useState<string | null>(null);
   const ready = s.tickets.filter((t) => t.state === "Ready");
   const done = s.tickets.filter((t) => t.state === "Done").sort((a, b) => (stampAt(b) ?? 0) - (stampAt(a) ?? 0));
-  const next = ready[0];
+  const next = s.tickets.find((t) => t.id === s.nextPull.id);
   const last = done[0];
   const { pool, active } = s.limits;
   const setPool = (n: number) => { if (n >= 1 && n <= 50) void rpc.call("set_pool", { size: n }).then(refetch, report); };
@@ -740,9 +740,9 @@ function FloorView({ s, now, rpc, report, refetch }: { s: FactoryState; now: num
             <div className="fx-label text-[10px] text-muted-foreground">Next pull <span className="fx-mono float-right">{next.id}</span></div>
             <div className="fx-title text-lg" style={{ color: "var(--cos-ac)" }}>{next.title}</div>
             <span className="fx-tag w-fit">{repoTagOf(next)}</span>
-            <div className="mt-auto text-muted-foreground">{active >= pool ? "Waits for a free slot" : "Starts now"}</div>
+            <div className="mt-auto text-muted-foreground">{s.nextPull.why}</div>
           </>
-        ) : <div className="m-auto text-muted-foreground">Nothing ready</div>)}
+        ) : <div className="m-auto text-muted-foreground">{s.nextPull.why}</div>)}
         <div className="grid min-w-0 flex-1 grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-4">
           {LANES.map((l) => {
             const items = l.col === "Shipping" ? [] : s.tickets.filter((t) => t.state === l.col && t.claim !== null);

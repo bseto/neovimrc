@@ -4,7 +4,7 @@ import { mkdtemp, mkdir, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { artifactIndex, criteriaVersion, stampAt, toDo } from "./stamp.ts";
-import { activeCount, addBatch, chatTargets, humanChat, addOutput, addPlanTickets, ticketKey, TICKET_MAX_BYTES, MASKED, applyStall, archiveDue, proposePlan, askPlanner, answerWorker, setDrafts, editDraft, markReady, missingHeadings, startNow, acceptanceOf, startState, claim, decide, DROP, insideRoot, makeSummary, markOutput, moveTicket, nextDispatches, plannersDue, planOf, plannerBrief, settlePlans, prioritize, raiseNeeds, workerNeeds, reject, serialStore, setArchived, settle, stallAction, stallDue, heartbeat, NUDGE_GRACE_MS, submit, waitsOn, recordChange, proposeEdit, applyProposal, dismissProposal, type Board, type Ticket } from "./factory.ts";
+import { activeCount, addBatch, chatTargets, humanChat, addOutput, addPlanTickets, ticketKey, TICKET_MAX_BYTES, MASKED, applyStall, archiveDue, proposePlan, askPlanner, answerWorker, setDrafts, editDraft, markReady, missingHeadings, startNow, acceptanceOf, startState, claim, decide, DROP, insideRoot, makeSummary, markOutput, moveTicket, nextDispatches, nextPull, plannersDue, planOf, plannerBrief, settlePlans, prioritize, raiseNeeds, workerNeeds, reject, serialStore, setArchived, settle, stallAction, stallDue, heartbeat, NUDGE_GRACE_MS, submit, waitsOn, recordChange, proposeEdit, applyProposal, dismissProposal, type Board, type Ticket } from "./factory.ts";
 
 const ticket = (): Ticket => ({
   id: "F-1", title: "t", body: "", jira: null, repo: "/r", projectId: "p", state: "Ready", claim: null,
@@ -790,4 +790,23 @@ test("planner edit proposals: siblings apply together, dismiss changes nothing, 
   assert.equal(a.title, "A");
   assert.deepEqual(plan.proposals, []);
   assert.throws(() => applyProposal(b, "F-1", "E-1", 6, "board"), /No proposal/);
+});
+
+test("nextPull: the Ready ticket dispatch starts next, or why none can", () => {
+  const mk = (id: string, x: Partial<Ticket> = {}): Ticket => ({ ...ticket(), id, repo: `/${id}`, ...x });
+  const pull = (ts: Ticket[], pool = 2) => nextPull({ nextId: 9, tickets: ts }, pool);
+  assert.deepEqual(pull([]), { id: null, why: "Nothing ready" });
+  // blocked first Ready ticket is skipped
+  assert.deepEqual(pull([mk("F-1", { dependsOn: ["F-9"] }), mk("F-2")]), { id: "F-2", why: "Starts now" });
+  // held (parked) ticket is skipped
+  assert.deepEqual(pull([mk("F-1", { parked: true }), mk("F-2")]), { id: "F-2", why: "Starts now" });
+  assert.deepEqual(pull([mk("F-1", { parked: true }), mk("F-2", { dependsOn: ["F-1"] })]), { id: null, why: "All blocked" });
+  // repo lock: an active code ticket holds the repo
+  const busy = mk("F-5", { repo: "/r" });
+  claim(busy, "w", 1); // Ready -> Build, holds /r
+  assert.deepEqual(pull([busy, mk("F-1", { repo: "/r" })], 5), { id: null, why: "Waits for the repo lock" });
+  // full pool: the ticket is next, but waits
+  assert.deepEqual(pull([busy, mk("F-1")], 1), { id: "F-1", why: "Waits for a free slot" });
+  const nh = (id: string) => mk(id, { state: "Needs human" });
+  assert.deepEqual(pull([nh("F-6"), nh("F-7"), nh("F-8"), nh("F-9"), nh("F-10"), nh("F-11"), mk("F-1")], 50).why, "Waits: Needs human is full");
 });

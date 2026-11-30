@@ -8,7 +8,7 @@ import { basename, dirname, isAbsolute, join } from "node:path";
 import { defineRpcContract, type BbPluginApi, type ExperimentalPluginRpcHandlerContext } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import {
-  ACTIONS, chatTargets, activeCount, addBatch, DEFAULT_CHECK, isCode, MASKED, addOutput, addPlanTickets, docsProject, applyStall, archiveDue, NUDGE_GRACE_MS, type Probe, stallAction, stallDue, claim, decide, held, heartbeat, insideRoot, isFinal, makeSummary, markOutput, MOVE_TO, moveTicket, prioritize, startNow, DEFAULT_POOL, NEEDS_LIMIT, nextDispatches, plannersDue, planOf, plannerBrief, PLAN_NOTE_LINES, isPlanner, settlePlans, OUTPUT_KINDS, proposePlan, askPlanner, answerWorker, setDrafts, editDraft, markReady, raiseNeeds, workerNeeds, REASONS, reject, setArchived,
+  ACTIONS, chatTargets, activeCount, addBatch, DEFAULT_CHECK, isCode, MASKED, addOutput, addPlanTickets, docsProject, applyStall, archiveDue, NUDGE_GRACE_MS, type Probe, stallAction, stallDue, claim, decide, held, heartbeat, insideRoot, isFinal, makeSummary, markOutput, MOVE_TO, moveTicket, prioritize, startNow, DEFAULT_POOL, NEEDS_LIMIT, nextDispatches, nextPull, plannersDue, planOf, plannerBrief, PLAN_NOTE_LINES, isPlanner, settlePlans, OUTPUT_KINDS, proposePlan, askPlanner, answerWorker, setDrafts, editDraft, markReady, raiseNeeds, workerNeeds, REASONS, reject, setArchived,
   KINDS, serialStore, settle, STATES, startState, stationFor, submit, waitsOn,
   type Action, type BatchItem, type Board, type Evidence, type Kind, type Option, type Output, type Reason, type State, type Ticket,
   recordChange, humanChat, proposeEdit, applyProposal, dismissProposal,
@@ -25,6 +25,8 @@ export type FactoryState = {
   threads: Record<string, { status: string; title: string | null }>;
   waits: Record<string, "Byron" | "others">;
   limits: { pool: number; active: number; needs: number };
+  /** The Ready ticket dispatch starts next, or why none can. */
+  nextPull: ReturnType<typeof nextPull>;
   models: ModelSettings;
   /** The Shipping agent: one read-only watcher, outside the pool. `since` is when it started; `polledAt` its last gh read. */
   shipper: { since: number; polledAt: number | null };
@@ -779,7 +781,7 @@ export default async function plugin(bb: BbPluginApi) {
       if (th) threads[threadId] = { status: th.archivedAt ? "archived" : th.status, title: th.title };
     }));
     const waits = Object.fromEntries(board.tickets.flatMap((t) => { const w = t.state === "Shipping" ? waitsOn(t) : null; return w ? [[t.id, w]] : []; }));
-    return { tickets: board.tickets, foremanThreadId: await getForeman(), leaseMs, threads, waits, limits: { pool, active: activeCount(board), needs: NEEDS_LIMIT }, models, shipper: { since: SHIPPER_SINCE, polledAt: shipperPolledAt } };
+    return { tickets: board.tickets, foremanThreadId: await getForeman(), leaseMs, threads, waits, limits: { pool, active: activeCount(board), needs: NEEDS_LIMIT }, nextPull: nextPull(board, pool), models, shipper: { since: SHIPPER_SINCE, polledAt: shipperPolledAt } };
   }
 
   {
