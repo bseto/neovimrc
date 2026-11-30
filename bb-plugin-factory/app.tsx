@@ -1,6 +1,6 @@
 // Factory v2 page: a Board of tickets by state, and a Floor of pixel villagers at their stations.
-import { useCallback, useEffect, useState } from "react";
-import type { CSSProperties, ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import type { CSSProperties, PointerEvent as ReactPointerEvent, ReactNode } from "react";
 import { definePluginApp, Markdown, ThreadChat, useBbNavigate, useRealtime, useRpc } from "@get-bb/plugin-sdk/app";
 import type { FactoryState, Output, rpcContract, Ticket } from "./server";
 import { Button } from "@/components/ui/button";
@@ -11,6 +11,8 @@ import { archivedFrom, artifactIndex, stampAt } from "./lib/stamp";
 import { blockedBy } from "./lib/deps";
 import { chip, EFFORTS, MODELS, modelLabel, projectKey, repoTagOf, resolve, STAGE_LABEL, STAGES } from "./lib/models";
 import type { Stage } from "./lib/models";
+import { clampBox, defaultBox, MIN_H, MIN_W, parseBox } from "./lib/chatbox";
+import type { Box } from "./lib/chatbox";
 import { useIsCompactViewport } from "@/components/ui/hooks/use-compact-viewport";
 
 const COL_STAGE: Partial<Record<string, Stage>> = { Plan: "plan", Build: "build", Verify: "verify", Shipping: "ship" };
@@ -812,18 +814,67 @@ function FactoryPage() {
       </div>
       {models !== null && data !== null ? <SettingsDrawer s={data} target={models} rpc={rpc} report={report} refetch={refetch} close={() => setModels(null)} /> : null}
       {view === null ? null : <OutputViewer key={`${view.id}/${view.index}`} {...view} close={() => setView(null)} />}
-      {chatId === null ? null : (
-        // Non-modal: the board behind stays visible. Bottom sheet on a phone, floating box otherwise.
-        <div role="dialog" aria-label="Foreman chat" className={cn("fixed z-50 flex flex-col overflow-hidden border border-border bg-background shadow-xl", compact ? "inset-x-0 bottom-0 h-[75dvh] rounded-t-xl" : "bottom-4 right-4 h-[600px] max-h-[80vh] w-[440px] max-w-[calc(100vw-2rem)] rounded-xl")}>
-          <div className="flex items-center border-b border-border px-3 py-1.5">
-            <span className="text-sm font-medium">Foreman</span>
-            <Button size="sm" variant="ghost" className="ml-auto" aria-label="Close Foreman chat" onClick={() => setChatId(null)}>
-              <Icon name="X" className="size-4" />
-            </Button>
-          </div>
-          <ThreadChat threadId={chatId} variant="compact" className="min-h-0 flex-1" />
-        </div>
-      )}
+      {chatId === null ? null : <ForemanChat threadId={chatId} compact={compact} close={() => setChatId(null)} />}
+    </div>
+  );
+}
+
+const BOX_KEY = "factory.foremanChat.box";
+
+function loadBox(): Box {
+  let saved: Box | null = null;
+  try { saved = parseBox(localStorage.getItem(BOX_KEY)); } catch { /* storage blocked: use the default */ }
+  return saved ? clampBox(saved, window.innerWidth, window.innerHeight) : defaultBox(window.innerWidth, window.innerHeight);
+}
+
+// Non-modal: the board behind stays visible. Bottom sheet on a phone; on a desktop a box the user drags by the header and resizes from the corner.
+function ForemanChat({ threadId, compact, close }: { threadId: string; compact: boolean; close: () => void }) {
+  const [box, setBox] = useState(loadBox);
+  const ref = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    try { localStorage.setItem(BOX_KEY, JSON.stringify(box)); } catch { /* not saved */ }
+  }, [box]);
+  useEffect(() => {
+    const fit = () => setBox((b) => clampBox(b, window.innerWidth, window.innerHeight));
+    window.addEventListener("resize", fit);
+    return () => window.removeEventListener("resize", fit);
+  }, []);
+  useEffect(() => {
+    const el = ref.current;
+    if (compact || el === null) return;
+    // The native corner handle sets the size; copy it into state so it is saved and clamped.
+    const ro = new ResizeObserver(() => setBox((b) => {
+      const w = el.offsetWidth, h = el.offsetHeight;
+      return w === b.w && h === b.h ? b : clampBox({ ...b, w, h }, window.innerWidth, window.innerHeight);
+    }));
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [compact]);
+  const drag = (e: ReactPointerEvent<HTMLDivElement>) => {
+    if (compact || e.button !== 0 || (e.target as HTMLElement).closest("button")) return;
+    const head = e.currentTarget, sx = e.clientX - box.x, sy = e.clientY - box.y;
+    head.setPointerCapture(e.pointerId);
+    const move = (m: PointerEvent) => setBox((b) => clampBox({ ...b, x: m.clientX - sx, y: m.clientY - sy }, window.innerWidth, window.innerHeight));
+    const up = () => { head.removeEventListener("pointermove", move); head.removeEventListener("pointerup", up); head.removeEventListener("pointercancel", up); };
+    head.addEventListener("pointermove", move);
+    head.addEventListener("pointerup", up);
+    head.addEventListener("pointercancel", up);
+  };
+  return (
+    <div
+      ref={ref}
+      role="dialog"
+      aria-label="Foreman chat"
+      className={cn("fixed z-50 flex flex-col overflow-hidden border border-border bg-background shadow-xl", compact ? "inset-x-0 bottom-0 h-[75dvh] rounded-t-xl" : "resize rounded-xl")}
+      style={compact ? undefined : { left: box.x, top: box.y, width: box.w, height: box.h, minWidth: MIN_W, minHeight: MIN_H, maxWidth: "calc(100vw - 16px)", maxHeight: "calc(100vh - 16px)" }}
+    >
+      <div className={cn("flex touch-none select-none items-center border-b border-border px-3 py-1.5", !compact && "cursor-move")} onPointerDown={drag}>
+        <span className="text-sm font-medium">Foreman</span>
+        <Button size="sm" variant="ghost" className="ml-auto" aria-label="Close Foreman chat" onClick={close}>
+          <Icon name="X" className="size-4" />
+        </Button>
+      </div>
+      <ThreadChat threadId={threadId} variant="compact" className="min-h-0 flex-1" />
     </div>
   );
 }
