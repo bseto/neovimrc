@@ -364,7 +364,7 @@ export function markReady(b: Board, plan: Ticket, now: number, by: string): stri
 }
 
 const draftBatch = (t: Ticket, drafts: Draft[]): BatchItem[] =>
-  drafts.map((d) => ({ key: d.key, title: d.title, repo: d.repo, kind: d.kind, jira: t.jira, dependsOn: d.dependsOn, body: d.body, acceptance: acceptanceOf(d.body), planId: t.id, ...(d.project ? { projectTag: d.project } : {}) }));
+  drafts.map((d) => ({ key: d.key, title: d.title, repo: d.repo, kind: d.kind, jira: t.jira, dependsOn: d.dependsOn, ...planParts(d.body), planId: t.id, ...(d.project ? { projectTag: d.project } : {}) }));
 
 /** The board, the Foreman or the CoS picks an option. Back to the paused state keeps the claim; anything else frees it. The caller logs the choice. */
 export function decide(t: Ticket, index: number, now: number): Option {
@@ -447,19 +447,27 @@ export function startNow(b: Board, id: string, now: number, by: string): void {
   note(t, now, `start now by ${by}`);
 }
 
-/** The lines under a plan text's "Acceptance checks" heading, without list marks; stops at the next heading. */
-export function acceptanceOf(body: string): string[] {
-  const lines = body.split("\n");
-  const i = lines.findIndex((l) => /^\s*(#+\s*)?(\*\*)?Acceptance checks\b/i.test(l));
-  if (i < 0) return [];
-  const out: string[] = [];
-  for (const l of lines.slice(i + 1)) {
-    if (/^\s*(#+\s|\*\*\w)|^\s*\w[\w ]*:\s*$/.test(l)) break;
-    const x = l.replace(/^\s*([-*•]|\d+[.)])\s*(\[[ x]\]\s*)?/i, "").trim();
-    if (x) out.push(x);
-  }
-  return out;
+const CHECKS = /(^|\s)(#+\s*)?(\*\*)?Acceptance checks\b(\*\*)?:?(\*\*)?/i;
+// A line heading ("## X", "**X**", "X:" alone on a line) or a known plan label, also inline ("... Out of scope: y").
+const NEXT = /\n\s*(#+\s|\*\*\w)|\n\s*\w[\w ]*:\s*(\n|$)|(^|\s)(#+\s*)?(\*\*)?(Goal|Steps|Files|Out of scope|Notes|Context|Why)\b(\*\*)?:/i;
+const unmark = (l: string) => l.replace(/^\s*([-*•]|\d+[.)])\s*(\[[ x]\]\s*)?/i, "").trim();
+
+/** A plan text as a ticket: body = the text without its "Acceptance checks" section; acceptance = one check per line or inline "- x - y" item. No heading: every non-empty line is a check. */
+export function planParts(text: string): { body: string; acceptance: string[] } {
+  const m = CHECKS.exec(text);
+  if (m === null) return { body: "", acceptance: text.split("\n").map(unmark).filter(Boolean) };
+  const rest = text.slice(m.index + m[0].length);
+  const n = NEXT.exec(rest);
+  const sec = rest.slice(0, n?.index ?? rest.length).trim();
+  const after = n ? rest.slice(n.index) : "";
+  const acceptance = (sec.includes("\n") ? sec.split("\n") : sec.split(/\s[-*•]\s/)).map(unmark).filter(Boolean);
+  const body = [text.slice(0, m.index).trimEnd(), after.replace(/^[ \t]+/, "").replace(/^\n+/, "")].filter(Boolean).join(after.startsWith("\n") ? "\n\n" : "\n");
+  return { body: body.replace(/\n{3,}/g, "\n\n").trim(), acceptance };
 }
+
+/** A ticket body with its acceptance criteria, for workers (bb factory show) and the planner brief. */
+export const bodyWithChecks = (t: { body: string; acceptance?: string[] }): string =>
+  t.acceptance?.length ? `${t.body}${t.body ? "\n\n" : ""}Acceptance checks:\n${t.acceptance.map((a) => `- ${a}`).join("\n")}` : t.body;
 
 /** Changes the start order of Ready tickets: nextDispatches takes them in board order. `before` null puts it first. */
 export function prioritize(b: Board, id: string, before: string | null, now: number, by: string): void {
@@ -554,7 +562,7 @@ export function plannerBrief(p: Ticket, tickets: Ticket[]): string {
     `# You are the factory planner for Plan ticket ${p.id}: ${p.title}`,
     p.plannerNote ? `# Handoff note from your last session (${new Date(p.plannerNote.at).toLocaleString()})\n${p.plannerNote.text}` : "# Handoff note: none yet",
     `# Items\n${items.map((t) => `${t.id} [${t.state}] ${t.title}`).join("\n") || "none yet"}`,
-    ...items.filter((t) => !OVER.includes(t.state)).map((t) => `# Plan text of ${t.id}: ${t.title}\n${t.body}`),
+    ...items.filter((t) => !OVER.includes(t.state)).map((t) => `# Plan text of ${t.id}: ${t.title}\n${bodyWithChecks(t)}`),
   ].join("\n\n");
 }
 
@@ -737,7 +745,7 @@ export function serialStore(kv: { get<T>(k: string): Promise<T | undefined>; set
 
 /** Plan items as batch items. An item without a key gets its 1-based number as key. */
 const planBatch = (t: Ticket, items: PlanItem[]): BatchItem[] =>
-  items.map((x, i) => ({ key: x.key ?? `${i + 1}`, title: x.title, repo: x.repo, kind: x.kind, jira: t.jira, dependsOn: x.dependsOn, acceptance: [x.acceptance], planId: t.id, body: `Kind: ${x.kind}\nPlanned from ${t.jira ?? t.id}.\n\nAcceptance: ${x.acceptance}` }));
+  items.map((x, i) => ({ key: x.key ?? `${i + 1}`, title: x.title, repo: x.repo, kind: x.kind, jira: t.jira, dependsOn: x.dependsOn, ...planParts(x.acceptance), planId: t.id }));
 
 /** Approved plan: all items and their dependsOn become Ready tickets in one addBatch. With a planner the Plan ticket stays in Plan and tracks them; else it is Done (decide moved it). */
 export function addPlanTickets(b: Board, t: Ticket, now: number): string[] {

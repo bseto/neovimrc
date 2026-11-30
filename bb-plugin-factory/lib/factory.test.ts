@@ -4,7 +4,7 @@ import { mkdtemp, mkdir, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { artifactIndex, criteriaVersion, stampAt, toDo } from "./stamp.ts";
-import { activeCount, addBatch, chatTargets, humanChat, addOutput, addPlanTickets, ticketKey, TICKET_MAX_BYTES, MASKED, applyStall, archiveDue, proposePlan, askPlanner, answerWorker, setDrafts, editDraft, markReady, missingHeadings, startNow, acceptanceOf, startState, claim, decide, DROP, insideRoot, makeSummary, markOutput, moveTicket, nextDispatches, nextPull, plannersDue, planOf, plannerBrief, settlePlans, prioritize, raiseNeeds, workerNeeds, reject, serialStore, setArchived, settle, stallAction, stallDue, heartbeat, NUDGE_GRACE_MS, submit, waitsOn, recordChange, proposeEdit, applyProposal, dismissProposal, type Board, type Ticket } from "./factory.ts";
+import { activeCount, addBatch, chatTargets, humanChat, addOutput, addPlanTickets, ticketKey, TICKET_MAX_BYTES, MASKED, applyStall, archiveDue, proposePlan, askPlanner, answerWorker, setDrafts, editDraft, markReady, missingHeadings, startNow, planParts, bodyWithChecks, startState, claim, decide, DROP, insideRoot, makeSummary, markOutput, moveTicket, nextDispatches, nextPull, plannersDue, planOf, plannerBrief, settlePlans, prioritize, raiseNeeds, workerNeeds, reject, serialStore, setArchived, settle, stallAction, stallDue, heartbeat, NUDGE_GRACE_MS, submit, waitsOn, recordChange, proposeEdit, applyProposal, dismissProposal, type Board, type Ticket } from "./factory.ts";
 
 const ticket = (): Ticket => ({
   id: "F-1", title: "t", body: "", jira: null, repo: "/r", projectId: "p", state: "Ready", claim: null,
@@ -464,7 +464,7 @@ test("plan: propose raises one card; approve adds Ready tickets; bad items are r
   assert.equal(b.tickets[1].state, "Ready");
   assert.equal(b.tickets[1].repo, "/r/a");
   assert.equal(b.tickets[1].kind, "code");
-  assert.match(b.tickets[1].body, /tests pass/);
+  assert.equal(b.tickets[1].body, ""); // no heading: the text is all criteria
   assert.deepEqual([b.tickets[1].acceptance, b.tickets[1].planId], [["tests pass"], t.id]);
 });
 
@@ -657,7 +657,7 @@ test("draft: planner only; bad headings and cycles refused; edit re-checks; mark
   const [a, bb] = b.tickets.slice(2);
   assert.equal(a.state, "Ready");
   assert.equal(a.projectTag, "p1");
-  assert.equal(a.body, body);
+  assert.equal(a.body, "## Goal\nShip A.\n## Steps\n1. Do A."); // checks section moved to acceptance
   assert.deepEqual(bb.dependsOn, ["F-10", "F-2"]);
   assert.deepEqual([a.acceptance, a.planId], [["npm test passes."], "F-1"]);
   assert.throws(() => markReady(b, plan, 4, "board"), /at least one draft/);
@@ -700,10 +700,38 @@ test("move to front and start now: order, unpark, refused while blocked", () => 
   assert.throws(() => startNow(b, "F-1", 3, "board"), /Ready tickets only/);
 });
 
-test("acceptanceOf: list lines under the Acceptance checks heading only", () => {
-  assert.deepEqual(acceptanceOf("## Goal\nx\n## Acceptance checks\n- [ ] A works\n2. B works\n\n## Files\n- a.ts"), ["A works", "B works"]);
-  assert.deepEqual(acceptanceOf("**Acceptance checks**\n* one\nOut of scope:\n- two"), ["one"]);
-  assert.deepEqual(acceptanceOf("no heading"), []);
+test("planParts: body without the Acceptance checks section; one criterion per check", () => {
+  assert.deepEqual(planParts("## Goal\nx\n## Acceptance checks\n- [ ] A works\n2. B works\n\n## Files\n- a.ts"), { body: "## Goal\nx\n\n## Files\n- a.ts", acceptance: ["A works", "B works"] });
+  assert.deepEqual(planParts("**Goal**\ny\n**Acceptance checks**\n* one\nOut of scope:\n- two"), { body: "**Goal**\ny\n\nOut of scope:\n- two", acceptance: ["one"] });
+  // Line-start labels with text after the colon (the F-68 shape).
+  assert.deepEqual(planParts("Goal: g.\nAcceptance checks:\n- a -p b\n- c\nOut of scope: none."), { body: "Goal: g.\n\nOut of scope: none.", acceptance: ["a -p b", "c"] });
+  // F-62 shape: every heading inline on one line.
+  assert.deepEqual(planParts("Goal: split plans. Steps: 1. Add a helper. 2. Use it. Files: lib/factory.ts. Acceptance checks: - npm test passes - show prints the checks Out of scope: migration."), { body: "Goal: split plans. Steps: 1. Add a helper. 2. Use it. Files: lib/factory.ts.\nOut of scope: migration.", acceptance: ["npm test passes", "show prints the checks"] });
+  assert.deepEqual(planParts("tests pass\n\n- page shows X"), { body: "", acceptance: ["tests pass", "page shows X"] });
+});
+
+test("plan items become description + criteria on both paths; show and the planner brief list the criteria", () => {
+  const t = { ...ticket(), id: "F-1", state: "Plan" as const, jira: null };
+  claim(t, "p1", 0);
+  proposePlan(t, "p1", [JSON.stringify({ title: "A", kind: "code", repo: "/r", acceptance: "Goal: split plans. Steps: 1. Add a helper. 2. Use it. Files: lib/factory.ts. Acceptance checks: - npm test passes - show prints the checks Out of scope: migration." }), JSON.stringify({ title: "B", kind: "code", repo: "/r", acceptance: "tests pass" })], 1);
+  decide(t, 0, 2);
+  const b: Board = { nextId: 2, tickets: [t] };
+  addPlanTickets(b, t, 2);
+  const [a, c] = b.tickets.slice(1);
+  assert.doesNotMatch(a.body, /Acceptance|npm test/);
+  assert.deepEqual(a.acceptance, ["npm test passes", "show prints the checks"]);
+  assert.deepEqual([c.body, c.acceptance], ["", ["tests pass"]]);
+  const plan: Ticket = { ...ticket(), id: "F-5", state: "Plan", claim: null, plannerThreadId: "pl", items: [] };
+  const b2: Board = { nextId: 6, tickets: [plan] };
+  setDrafts(b2, plan, "pl", [JSON.stringify({ key: "x", title: "X", kind: "code", repo: "/r", body: "## Goal\ng\n## Steps\n1. s\n## Acceptance checks\n- one\n- two\n## Out of scope\nno push" })], 1);
+  markReady(b2, plan, 2, "board");
+  const x = b2.tickets[1];
+  assert.equal(x.body, "## Goal\ng\n## Steps\n1. s\n\n## Out of scope\nno push");
+  assert.deepEqual(x.acceptance, ["one", "two"]);
+  assert.equal(bodyWithChecks(x), `${x.body}\n\nAcceptance checks:\n- one\n- two`);
+  assert.equal(bodyWithChecks(c), "Acceptance checks:\n- tests pass");
+  plan.items = [x.id];
+  assert.match(plannerBrief(plan, b2.tickets), /Acceptance checks:\n- one\n- two/);
 });
 
 test("history: recordChange skips no-ops; Verify stores the criteria version it checks and its verdict", () => {

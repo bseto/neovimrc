@@ -54,6 +54,9 @@ own kv, skills and memory tags.
 - Foreman: always exists (pinned, Sonnet). The plugin re-creates it when it is
   archived, injects the board at each session, sends it one line per event and
   clears it when idle over 40% context (or on the board's Clear Foreman button).
+- Plan items (proposed or drafted) become tickets with a description (the plan
+  text without its Acceptance checks section) and one acceptance criterion per
+  check. `bb factory show` and the planner brief print the criteria.
 - Workers are archived at Done and at Dropped.
 - Needs human cards hold a kind (`decide`, `approve-action`, `stuck`,
   `conflict`), one ask, options (each to a state) and a next step. The plugin

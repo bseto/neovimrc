@@ -11,7 +11,7 @@ import {
   ACTIONS, chatTargets, activeCount, addBatch, DEFAULT_CHECK, isCode, MASKED, addOutput, addPlanTickets, docsProject, applyStall, archiveDue, NUDGE_GRACE_MS, type Probe, stallAction, stallDue, claim, decide, held, heartbeat, insideRoot, isFinal, makeSummary, markOutput, MOVE_TO, moveTicket, prioritize, startNow, DEFAULT_POOL, NEEDS_LIMIT, nextDispatches, nextPull, plannersDue, planOf, plannerBrief, PLAN_NOTE_LINES, isPlanner, settlePlans, OUTPUT_KINDS, proposePlan, askPlanner, answerWorker, setDrafts, editDraft, markReady, raiseNeeds, workerNeeds, REASONS, reject, setArchived,
   KINDS, serialStore, settle, STATES, startState, stationFor, submit, waitsOn,
   type Action, type BatchItem, type Board, type Evidence, type Kind, type Option, type Output, type Reason, type State, type Ticket,
-  recordChange, humanChat, proposeEdit, applyProposal, dismissProposal,
+  recordChange, humanChat, proposeEdit, applyProposal, dismissProposal, bodyWithChecks,
 } from "./lib/factory.ts";
 import { assertReadOnlyGh, readPr, watchPr, type PrRead } from "./lib/shipping.ts";
 import { blockedBy, checkDeps, graphText, parseDeps } from "./lib/deps.ts";
@@ -201,7 +201,7 @@ function detail(t: Ticket): string {
     t.jira ? `Jira: ${t.jira}` : "",
     t.builderThreadId ? `Builder: ${t.builderThreadId}` : "",
     "",
-    t.body,
+    bodyWithChecks(t),
     "",
     t.summary ? `Summary: ${[t.summary.headline, ...t.summary.bullets.map((b) => `  - ${b}`)].join("\n")}` : "Summary: none yet",
     t.handoff ? `Handoff note: ${t.handoff}` : "Handoff note: none yet",
