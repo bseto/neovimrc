@@ -285,6 +285,7 @@ export function proposePlan(t: Ticket, threadId: string | undefined, raw: string
     if (item.title === "" || item.acceptance === "") throw new Error(`Item ${i + 1} needs title and acceptance.`);
     if (!ITEM_KINDS.includes(item.kind)) throw new Error(`Item ${i + 1}: kind must be one of ${ITEM_KINDS.join(", ")}.`);
     if (!item.repo.startsWith("/")) throw new Error(`Item ${i + 1}: repo must be an absolute path.`);
+    checkLines(`Item ${i + 1}`, item.acceptance);
     const deps = Array.isArray(o.dependsOn) ? o.dependsOn.filter((d): d is string => typeof d === "string" && d.trim() !== "").map((d) => d.trim()) : [];
     return { ...item, ...(f("key") ? { key: f("key") } : {}), ...(deps.length ? { dependsOn: deps } : {}) };
   });
@@ -308,6 +309,12 @@ export const PLAN_HEADINGS = ["Goal", "Steps", "Acceptance checks"] as const;
 export const missingHeadings = (body: string) =>
   PLAN_HEADINGS.filter((h) => !new RegExp(`^\\s*(#+\\s*)?(\\*\\*)?${h}\\b`, "im").test(body));
 
+/** Longest plan text line draft and propose accept, so Byron can scan the plan. */
+export const MAX_PLAN_LINE = 300;
+const checkLines = (what: string, text: string) => text.split("\n").forEach((l, i) => {
+  if (l.length > MAX_PLAN_LINE) throw new Error(`${what}: line ${i + 1} has ${l.length} characters (max ${MAX_PLAN_LINE}). Split it into shorter lines or bullets.`);
+});
+
 /** Refuses a bad draft set: missing fields or headings, duplicate keys, unknown deps or a cycle. Does not change the board. */
 export function checkDrafts(b: Board, plan: Ticket, drafts: Draft[]): void {
   if (drafts.length === 0) throw new Error(`${plan.id}: give at least one draft.`);
@@ -317,6 +324,7 @@ export function checkDrafts(b: Board, plan: Ticket, drafts: Draft[]): void {
     if (!d.repo?.startsWith("/")) throw new Error(`Draft ${d.key}: repo must be an absolute path.`);
     const miss = missingHeadings(d.body ?? "");
     if (miss.length) throw new Error(`Draft ${d.key}: the plan text needs the heading${miss.length > 1 ? "s" : ""} ${miss.join(", ")}.`);
+    checkLines(`Draft ${d.key}`, d.body ?? "");
   }
   addBatch({ nextId: b.nextId, tickets: [...b.tickets] }, draftBatch(plan, drafts), plan.projectId, 0); // dry run on a copy: duplicate key, unknown dep or cycle throws
 }

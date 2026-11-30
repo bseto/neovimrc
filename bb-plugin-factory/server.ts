@@ -233,8 +233,8 @@ const usage = `Usage:
   bb factory answer <id> --text "<answer>"  planner only: answer the worker; refused on a Needs human ticket
   bb factory output <id> <${OUTPUT_KINDS.join("|")}> [<link>] [--reason <text>]  worker: record what the ticket made
   bb factory plan <JIRA-KEY> --repo <path> [--body <text>]  add a Plan ticket; its planner thread (no pool slot) splits the Jira issue into items
-  bb factory draft <plan-id> --item <json>...  planner only: store drafts {key,title,kind,repo,project?,dependsOn?:[key|F-id],body} on its Plan ticket; body needs Goal, Steps, Acceptance checks
-  bb factory propose <id> --item <json>...  planner: propose items {title,kind,repo,acceptance,key?,dependsOn?:[key|F-id]}; set key/dependsOn when order matters; raises the one approval card
+  bb factory draft <plan-id> --item <json>...  planner only: store drafts {key,title,kind,repo,project?,dependsOn?:[key|F-id],body} on its Plan ticket; body needs Goal, Steps, Acceptance checks; no line over 300 characters
+  bb factory propose <id> --item <json>...  planner: propose items {title,kind,repo,acceptance,key?,dependsOn?:[key|F-id]}; set key/dependsOn when order matters; no acceptance line over 300 characters; raises the one approval card
   bb factory move <id> --to <Plan|Ready|Dropped>  move a ticket no worker holds; --to Dropped also stops a held one
   bb factory priority <id> --first|--before <F-id>  change which Ready ticket starts first
   bb factory pool [<n>]                    show or set the pool size: max active workers (default ${DEFAULT_POOL})
@@ -964,8 +964,8 @@ export default async function plugin(bb: BbPluginApi) {
       { name: "answer", summary: "Planner only: answer the worker on an item", usage: `bb factory answer <id> --text <answer>` },
       { name: "output", summary: "Record what the ticket made", usage: `bb factory output <id> <${OUTPUT_KINDS.join("|")}> [<link>] [--reason <text>]` },
       { name: "plan", summary: "Add a Plan ticket for a Jira key", usage: "bb factory plan <JIRA-KEY> --repo <path> [--body <text>]" },
-      { name: "draft", summary: "Planner only: store draft items on its Plan ticket (the board marks them ready)", usage: "bb factory draft <plan-id> --item <json>..." },
-      { name: "propose", summary: "Planner: propose the breakdown", usage: "bb factory propose <id> --item <json>..." },
+      { name: "draft", summary: "Planner only: store draft items on its Plan ticket (the board marks them ready)", usage: "bb factory draft <plan-id> --item <json>...  (no body line over 300 characters)" },
+      { name: "propose", summary: "Planner: propose the breakdown", usage: "bb factory propose <id> --item <json>...  (no acceptance line over 300 characters)" },
       { name: "propose-edit", summary: "Planner only: propose edits to tickets of its plan; the human applies all parts or none", usage: `bb factory propose-edit <plan-id> --part '{"id":"F-n","title"?,"body"?,"acceptance"?:[..],"dependsOn"?:[..]}'... --note <why>` },
       { name: "decide", summary: "Foreman and Chief of Staff only: answer a Needs human card", usage: "bb factory decide <id> <option number>" },
       { name: "mark", summary: "Foreman and Chief of Staff only: mark an output final", usage: "bb factory mark <id> <output number>" },

@@ -454,6 +454,7 @@ test("plan: propose raises one card; approve adds Ready tickets; bad items are r
   const item = JSON.stringify({ title: "Fix A", kind: "code", repo: "/r/a", acceptance: "tests pass" });
   assert.throws(() => proposePlan(t, "p1", [JSON.stringify({ title: "x", kind: "bogus", repo: "/r", acceptance: "a" })], 1), /kind/);
   assert.throws(() => proposePlan(t, "p1", ["nope"], 1), /JSON/);
+  assert.throws(() => proposePlan(t, "p1", [JSON.stringify({ title: "x", kind: "code", repo: "/r", acceptance: `ok\n${"a".repeat(301)}` })], 1), /Item 1: line 2 has 301 characters \(max 300\)\. Split it into shorter lines or bullets\./);
   assert.throws(() => submit(t, "p1", "n", 1), /propose/);
   proposePlan(t, "p1", [item], 1);
   assert.equal(t.state, "Needs human");
@@ -634,12 +635,17 @@ test("draft: planner only; bad headings and cycles refused; edit re-checks; mark
   assert.throws(() => setDrafts(b, plan, "pl", [d({ key: "a", title: "A", body: "## Goal\nx" })], 1), /headings Steps, Acceptance checks/);
   assert.throws(() => setDrafts(b, plan, "pl", [d({ key: "a", title: "A", dependsOn: ["b"] }), d({ key: "b", title: "B", dependsOn: ["a"] })], 1), /cycle/);
   assert.throws(() => setDrafts(b, plan, "pl", [d({ key: "a", title: "A", dependsOn: ["zz"] })], 1), /no ticket ZZ/);
+  const long = (n: number) => `## Goal\n${"g".repeat(n)}\n## Steps\n1. Do A.\n## Acceptance checks\nnpm test passes.`;
+  assert.throws(() => setDrafts(b, plan, "pl", [d({ key: "a", title: "A", body: long(301) })], 1), /Draft a: line 2 has 301 characters.*Split it into shorter lines or bullets\./);
   assert.equal(plan.drafts, undefined);
+  setDrafts(b, plan, "pl", [d({ key: "a", title: "A", body: long(300) })], 1);
+  assert.equal(plan.drafts!.length, 1);
   setDrafts(b, plan, "pl", [d({ key: "a", title: "A", project: "p1" }), d({ key: "b", title: "B", dependsOn: ["a", "F-2"] })], 1);
   assert.equal(plan.drafts!.length, 2);
   // A human edit that makes a cycle changes nothing.
   assert.throws(() => editDraft(b, plan, "a", { dependsOn: ["b"] }, 2, "board"), /cycle/);
   assert.throws(() => editDraft(b, plan, "a", { body: "no headings" }, 2, "board"), /heading/);
+  assert.throws(() => editDraft(b, plan, "a", { body: long(301) }, 2, "board"), /line 2 has 301/);
   assert.equal(plan.drafts![0].dependsOn, undefined);
   editDraft(b, plan, "a", { title: "A2" }, 2, "board");
   assert.equal(plan.drafts![0].title, "A2");
