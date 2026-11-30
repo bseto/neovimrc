@@ -482,7 +482,7 @@ function OutputViewer({ id, index, close }: { id: string; index: number; close: 
   );
 }
 
-/** Side drawer: per-stage model and effort for a column, repo, project or ticket. Blank means inherit. Only the human edits it here. */
+/** Side drawer: per-stage model and effort for a column, repo, project or ticket. Blank means inherit. The board, the Foreman or the CoS may edit it (set_model). */
 function SettingsDrawer({ s, target, rpc, report, refetch, close }: { s: FactoryState; target: Target; rpc: ReturnType<typeof useRpc<typeof rpcContract>>; report: (e: unknown) => void; refetch: () => void; close: () => void }) {
   const t = target.kind === "ticket" ? s.tickets.find((x) => x.id === target.id) : undefined;
   const own = (st: Stage) => (target.kind === "column" ? s.models.column[st] : target.kind === "repo" ? s.models.repos[target.key]?.[st] : target.kind === "project" ? s.models.projects[target.key]?.[st] : t?.models?.[st]) ?? {};
@@ -701,7 +701,7 @@ function ShipperCard({ s, now }: { s: FactoryState; now: number }) {
   );
 }
 
-// Floor: Ready stack, one lane per station with a card per worker, Shipped stack. Pool size is human-only (the rpc checks).
+// Floor: Ready stack, one lane per station with a card per worker, Shipped stack. Pool size: board, Foreman or CoS only (the rpc checks).
 function FloorView({ s, now, rpc, report, refetch }: { s: FactoryState; now: number; rpc: Rpc; report: (e: unknown) => void; refetch: () => void }) {
   const [panel, setPanel] = useState<string | null>(null);
   const ready = s.tickets.filter((t) => t.state === "Ready");
@@ -788,7 +788,7 @@ const WIN_STAGES = ["build", "verify", "ship"] as const;
 const WIN_SELECT = "min-h-9 w-full border border-input bg-background px-2 text-xs";
 
 /** The large ticket window (a full-screen sheet on a phone). Left: details, model per stage, same-plan tickets. Right: agent panel (later tickets). */
-const BY_VAR: Record<ChangeBy, string> = { human: "needs", planner: "plan", worker: "build", foreman: "verify" };
+const BY_VAR: Record<ChangeBy, string> = { board: "needs", CoS: "needs", human: "needs", planner: "plan", worker: "build", Foreman: "verify", foreman: "verify" };
 const FIELD_LABEL: Record<ChangeField, string> = { title: "Title", description: "Description", acceptance: "Criteria", dependsOn: "Depends on", models: "Model" };
 const when = (at: number) => new Date(at).toLocaleString([], { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
 

@@ -44,8 +44,9 @@ own kv, skills and memory tags.
   (`none` needs a reason). A code ticket also needs a `commit` or `pr` output
   and a check on a clean tree (no `+dirty`).
 - A claimed code or doc ticket in Needs human keeps its repo lock and its pool slot.
-- Human-only (board, not CLI): answer cards and mark outputs.
-- `archive` and `unarchive` also work from the Foreman thread and the Chief of Staff thread. Workers are refused.
+- Board actions (answer cards, mark outputs, archive, move, priority, edit,
+  start, drafts, pool, models, reload): the board, the Foreman and the Chief
+  of Staff may act. Workers, planners and other threads are refused.
 - Outputs (`bb factory output`): pr, report, doc, commit, jira, none. PR status
   comes from `gh`, commit status from `git` (every 10 min). Non-final outputs
   wait in Shipping. Shipping goes to Done when all are final. A StackAdapt/infra
@@ -57,10 +58,10 @@ own kv, skills and memory tags.
 - Needs human cards hold a kind (`decide`, `approve-action`, `stuck`,
   `conflict`), one ask, options (each to a state) and a next step. The plugin
   adds "Drop the ticket" (to Dropped) to every card.
-- Human-only actions (answer a card, mark an output, clear the Foreman, restart
-  a parked ticket) work only through the board RPC. The CLI refuses them for
-  every caller, with or without a thread id. The SDK cannot tell the board
-  from other local clients, so an agent could still call the RPC route.
+- The CLI takes board actions only from the Foreman or the CoS thread. Some
+  actions have no CLI path (clear the Foreman, restart a parked ticket, models,
+  reload): use the board or the RPC. The SDK cannot tell the board from other
+  local clients, so an agent could still call the RPC route.
 - Parked: an answer that sends a ticket to Ready parks it, and so does any
   answer that frees a ticket after 2 cards in a row with no gate pass.
   Auto-dispatch and `bb factory dispatch` skip it. The board's Start button

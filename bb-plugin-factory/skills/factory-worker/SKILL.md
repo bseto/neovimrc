@@ -24,8 +24,8 @@ message is your whole context. Do not look for other threads.
   "not yours". Fix it, or raise a card. Never submit past a red check.
 - Your activity renews your lease. If you go idle, the factory nudges you
   once. Still idle 5 minutes later: it parks the ticket and archives your thread.
-- Never edit plugin storage. Only the human answers cards, archives tickets and marks outputs
-  final, on the Factory board.
+- Never edit plugin storage. Only the Factory board, the Foreman or the CoS answers
+  cards, archives tickets and marks outputs final.
 - Never use `ask-chief-of-staff` or `bb chief-of-staff ask`. If the ticket came
   from a Plan ticket, ask its planner (`bb factory ask`). Else raise a Needs human
   card (`bb factory needs`). Never message another thread.

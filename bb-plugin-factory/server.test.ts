@@ -1,4 +1,4 @@
-// Human-only actions: the board RPC, the Foreman and the CoS thread may act; plugins and other threads are refused.
+// Board actions: the board RPC, the Foreman and the CoS thread may act; plugins and other threads are refused.
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createFakePluginHost } from "@get-bb/plugin-sdk/testing";
@@ -53,7 +53,7 @@ test("CLI decide, mark, dispatch, edit and pool: refused with no thread id and f
   const d = await run(["decide", "F-1", "1"], { threadId: "fore" });
   assert.equal(d.exitCode, 0, d.stderr);
   assert.equal((await board()).state, "Build");
-  assert.equal((await board()).log.at(-1)?.text, 'decided "A" by Foreman');
+  assert.equal((await board()).log.at(-1)?.text, 'Foreman chose "A" -> Build');
 });
 
 test("the board RPC is the board actor; a plugin caller is refused; the log names the actor", async () => {
@@ -63,7 +63,7 @@ test("the board RPC is the board actor; a plugin caller is refused; the log name
     await assert.rejects(harness.behavior.callRpc(m, input, plugin), /Refused: only the Factory board/);
   }
   assert.deepEqual(await harness.behavior.callRpc("decide", { id: "F-1", index: 0 }), { state: "Build" });
-  assert.equal((await board()).log.at(-1)?.text, 'decided "A" by board');
+  assert.equal((await board()).log.at(-1)?.text, 'board chose "A" -> Build');
   const t = await board();
   Object.assign(t, { state: "Shipping", claim: null, outputs: [{ kind: "commit", link: "abc", status: "committed", final: false }] });
   await bb.storage.kv.set("board", { nextId: 2, tickets: [t] } satisfies Board);
@@ -219,11 +219,11 @@ test("history: each change path records {at, by, field, before, after}; repo, ji
   const t = await board();
   assert.deepEqual(t.acceptance, ["a1", "a2"]);
   assert.deepEqual(t.history?.map(({ by, field, before, after }) => [by, field, before, after]), [
-    ["foreman", "title", "t", "T2"],
-    ["foreman", "acceptance", "a1", "a1\na2"],
-    ["human", "description", "", "desc"],
-    ["human", "models", "verify model inherit", "verify model claude-opus-5-5"],
-    ["human", "models", "verify model claude-opus-5-5", "verify model inherit"],
+    ["Foreman", "title", "t", "T2"],
+    ["Foreman", "acceptance", "a1", "a1\na2"],
+    ["board", "description", "", "desc"],
+    ["board", "models", "verify model inherit", "verify model claude-opus-5-5"],
+    ["board", "models", "verify model claude-opus-5-5", "verify model inherit"],
   ]);
   assert.ok(t.history!.every((h) => typeof h.at === "number" && h.at > 0));
   assert.equal((await run(["edit", "F-1", "--acceptance", ""], { threadId: "fore" })).exitCode, 0); // one "" clears
@@ -247,7 +247,7 @@ test("needs: refused without question, why or where, and for actions outside the
   assert.equal(ok.exitCode, 0, ok.stderr);
 });
 
-test("handoff and reload are human-only; handoff waits for the note, then clears the Foreman", async () => {
+test("handoff and reload need the board, Foreman or CoS; handoff waits for the note, then clears the Foreman", async () => {
   const { harness, run } = await host();
   const plugin = { experimental_caller: { kind: "plugin", pluginId: "x" } } as const;
   await assert.rejects(harness.behavior.callRpc("handoff", null, plugin), /board/);
@@ -649,7 +649,7 @@ test("edit notify: the board's direct edit sends the diff to the planner when ch
   await assert.rejects(call("edit", { id: "F-3", title: "B", notify: true }), /held by/);
   assert.equal(sent.length, 0);
   const t = (await readBoard(bb.storage.kv)).tickets.find((x) => x.id === "F-2")!;
-  assert.deepEqual(t.history?.map((h) => [h.by, h.field]), [["human", "title"], ["human", "acceptance"], ["human", "title"]]);
+  assert.deepEqual(t.history?.map((h) => [h.by, h.field]), [["board", "title"], ["board", "acceptance"], ["board", "title"]]);
 });
 
 test("propose-edit: worker refused; planner proposes; only the board applies, all parts at once", async () => {
@@ -674,7 +674,21 @@ test("propose-edit: worker refused; planner proposes; only the board applies, al
   assert.deepEqual(await harness.behavior.callRpc("proposal", { id: "F-1", proposalId: "E-1", apply: true }), { ok: true });
   const tickets = (await readBoard(bb.storage.kv)).tickets;
   assert.equal(tickets[1].title, "A2");
-  assert.deepEqual(tickets[1].history?.map((h) => [h.by, h.approvedBy]), [["planner", "human"]]);
+  assert.deepEqual(tickets[1].history?.map((h) => [h.by, h.approvedBy]), [["planner", "board"]]);
   assert.deepEqual(tickets[0].proposals, []);
   assert.ok(sent.includes("pl"), "the planner hears the outcome");
+});
+
+test("plan approval with a planner logs the actor and -> Plan with the tracked items", async () => {
+  const { run, bb, kv } = await host();
+  const b = await readBoard(kv);
+  const t = b.tickets[0];
+  Object.assign(t, { kind: "plan", plannerThreadId: "pl", plan: [{ title: "A", kind: "code", repo: "/r", acceptance: "ok" }] });
+  t.needs!.options[0].to = "Done";
+  await bb.storage.kv.set("board", { nextId: b.nextId, tickets: [t] } satisfies Board);
+  const d = await run(["decide", "F-1", "1"], { threadId: "cos" });
+  assert.equal(d.exitCode, 0, d.stderr);
+  const log = (await readBoard(kv)).tickets[0].log.map((l) => l.text);
+  assert.equal(log.at(-1), 'CoS chose "A" -> Plan (tracking F-2)');
+  assert.ok(!log.some((l) => /human chose|decided /.test(l)));
 });

@@ -14,7 +14,7 @@ claim and no pool slot. Stay until the plugin archives you (all items Done or Dr
 - Only `bb factory` commands change the board. Text you write does not count.
 - Never edit code or plugin storage. Read code to plan; do not change it.
 - Never answer a Needs human card. Never run `decide`, `mark`, `archive`,
-  "Mark all ready", model, pool or reload actions. They are human only.
+  "Mark all ready", model, pool or reload actions. Only the board, the Foreman or the CoS does them.
 - Never use `ask-chief-of-staff`. Questions for the human go on a card (`bb factory needs`).
 - Keep chat answers short. Put detail in the item plan text, not in the chat.
 
@@ -83,7 +83,7 @@ A worker question arrives as `[factory] Worker question on F-n: ...`.
 ## 4. Propose edits to existing tickets
 
 When the human asks in a ticket window to change a ticket (split, tighten
-criteria, reorder), propose the edit. Do not run `edit`; only the human applies.
+criteria, reorder), propose the edit. Do not run `edit`; the board, the Foreman or the CoS applies.
 
 ```
 bb factory propose-edit <plan-id> --note "<why, one line>" \

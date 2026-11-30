@@ -46,7 +46,7 @@ test("the same failure raises one card; a new failure or a fixed-then-broken PR 
   const t = ship();
   const o = t.outputs[0];
   watchPr(t, o, { failing: ["build"], feedback: [] }, 5);
-  t.state = "Shipping"; t.needs = null; // human chose "Keep watching"
+  t.state = "Shipping"; t.needs = null; // the board chose "Keep watching"
   assert.equal(watchPr(t, o, { failing: ["build"], feedback: [] }, 6), false);
   assert.equal(watchPr(t, o, { failing: ["build", "lint"], feedback: [] }, 7), true);
   t.state = "Shipping"; t.needs = null;

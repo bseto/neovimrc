@@ -71,7 +71,7 @@ Do nothing else for them. A worker's stuck report: tell the user in one line.
 
 ## Answers
 
-Only the human reloads the plugin and clears your context, on the Factory board.
+Only the Factory board reloads the plugin and clears your context. The CLI has no command for it.
 Every card has a built-in "Drop the ticket" option: it ends the ticket
 (Dropped) and archives its worker.
 

@@ -307,7 +307,7 @@ test("stall check: an idle thread is nudged, then parked with a handoff 5m later
   assert.match(t.handoff, /last `npm test` exit 1/);
   assert.match(t.handoff, /Earlier handoff: rework: fix X/);
   assert.match(t.log.at(-1)!.text, /parked and archived b: still idle 5m after the nudge/);
-  assert.deepEqual(nextDispatches({ nextId: 2, tickets: [t] }), []); // only the human starts it again
+  assert.deepEqual(nextDispatches({ nextId: 2, tickets: [t] }), []); // only a start from the board, the Foreman or the CoS restarts it
 });
 
 test("stall check: a dangling tool with no new events renews twice, then nudges and parks", () => {
@@ -780,7 +780,7 @@ test("planner edit proposals: siblings apply together, dismiss changes nothing, 
   assert.deepEqual(a.acceptance, ["one", "two"]);
   assert.deepEqual(a.dependsOn, ["F-3"]);
   assert.equal(c.title, "C2");
-  assert.deepEqual((a.history as Ticket["history"])?.map((h) => [h.field, h.by, h.approvedBy]), [["acceptance", "planner", "human"], ["dependsOn", "planner", "human"]]);
+  assert.deepEqual((a.history as Ticket["history"])?.map((h) => [h.field, h.by, h.approvedBy]), [["acceptance", "planner", "board"], ["dependsOn", "planner", "board"]]);
   assert.deepEqual(plan.proposals, []);
   // dismiss leaves the tickets unchanged
   proposeEdit(b, "pl", [JSON.stringify({ id: "F-2", title: "New" })], "", 4);

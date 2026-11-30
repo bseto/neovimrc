@@ -75,9 +75,9 @@ export type Ticket = {
   items?: string[];
   /** Plan ticket: the planner's handoff note (max PLAN_NOTE_LINES lines), injected after each context clear. */
   plannerNote?: { text: string; at: number } | null;
-  /** Plan ticket: the planner's edit proposals for its tickets. Apply (human only) changes all parts at once. */
+  /** Plan ticket: the planner's edit proposals for its tickets. Apply (board, Foreman or CoS) changes all parts at once. */
   proposals?: Proposal[];
-  /** Plan ticket: the planner's draft items. Not tickets yet; mark_ready (human only) adds them all at once. */
+  /** Plan ticket: the planner's draft items. Not tickets yet; mark_ready (board, Foreman or CoS) adds them all at once. */
   drafts?: Draft[];
   handoff: string;
   summary: Summary | null;
@@ -90,11 +90,11 @@ export type Ticket = {
   /** The criteria version the newest Verify run checks, and its verdict once it ends. */
   verify?: { version: number; at: number; verdict?: "passed" | "rejected" };
 };
-export type ChangeBy = "human" | "planner" | "worker" | "foreman";
+export type ChangeBy = "board" | "Foreman" | "CoS" | "planner" | "worker" | "human" | "foreman"; // "human" and "foreman": entries stored before F-63
 export type ChangeField = "title" | "description" | "acceptance" | "dependsOn" | "models";
-export type Change = { at: number; by: ChangeBy; field: ChangeField; before: string; after: string; approvedBy?: "human" };
+export type Change = { at: number; by: ChangeBy; field: ChangeField; before: string; after: string; approvedBy?: string };
 /** Adds a history entry; no entry when nothing changed. */
-export function recordChange(t: Ticket, by: ChangeBy, field: ChangeField, before: string, after: string, now: number, approvedBy?: "human"): void {
+export function recordChange(t: Ticket, by: ChangeBy, field: ChangeField, before: string, after: string, now: number, approvedBy?: string): void {
   if (before !== after) (t.history ??= []).push({ at: now, by, field, before, after, ...(approvedBy ? { approvedBy } : {}) });
 }
 /** One ticket's part of a planner proposal: only the fields it sets change. */
@@ -338,7 +338,7 @@ export function setDrafts(b: Board, plan: Ticket, threadId: string | undefined, 
   return drafts;
 }
 
-/** Human only: changes one draft. The whole set is checked again; a bad edit changes nothing. */
+/** Board, Foreman or CoS: changes one draft. The whole set is checked again; a bad edit changes nothing. */
 export function editDraft(b: Board, plan: Ticket, key: string, patch: Partial<Omit<Draft, "key">>, now: number, by: string): Draft {
   const i = (plan.drafts ?? []).findIndex((d) => d.key === key);
   if (i < 0) throw new Error(`${plan.id} has no draft "${key}".`);
@@ -350,7 +350,7 @@ export function editDraft(b: Board, plan: Ticket, key: string, patch: Partial<Om
   return next[i];
 }
 
-/** Human only: all drafts become Ready tickets in one addBatch, or nothing changes. The new ids join the plan's items. */
+/** Board, Foreman or CoS: all drafts become Ready tickets in one addBatch, or nothing changes. The new ids join the plan's items. */
 export function markReady(b: Board, plan: Ticket, now: number, by: string): string[] {
   if (plan.state !== "Plan") throw new Error(`${plan.id} is ${plan.state}, not Plan.`);
   const drafts = plan.drafts ?? [];
@@ -366,7 +366,7 @@ export function markReady(b: Board, plan: Ticket, now: number, by: string): stri
 const draftBatch = (t: Ticket, drafts: Draft[]): BatchItem[] =>
   drafts.map((d) => ({ key: d.key, title: d.title, repo: d.repo, kind: d.kind, jira: t.jira, dependsOn: d.dependsOn, body: d.body, acceptance: acceptanceOf(d.body), planId: t.id, ...(d.project ? { projectTag: d.project } : {}) }));
 
-/** A human picks an option. Back to the paused state keeps the claim; anything else frees it. */
+/** The board, the Foreman or the CoS picks an option. Back to the paused state keeps the claim; anything else frees it. The caller logs the choice. */
 export function decide(t: Ticket, index: number, now: number): Option {
   const n = t.needs;
   if (t.state !== "Needs human" || n === null) throw new Error(`${t.id} is not waiting for a human.`);
@@ -382,7 +382,6 @@ export function decide(t: Ticket, index: number, now: number): Option {
   } else t.claim = null;
   // A worker that hit the same wall raises it again; only a human start may restart it.
   if (t.claim === null && (o.to === "Ready" || (t.needsInRow ?? 0) >= 2)) t.parked = true;
-  note(t, now, `human chose "${o.label}" -> ${o.to}`);
   return o;
 }
 
@@ -496,7 +495,7 @@ export function waitsOn(t: Ticket): "Byron" | "others" | null {
   return open.some((o) => o.kind !== "pr" || o.status === "draft" || o.status === "merged" || o.review === "approved") ? "Byron" : "others";
 }
 
-/** A human marks an output final (applied, posted, accepted). */
+/** The board, the Foreman or the CoS marks an output final (applied, posted, accepted). */
 export function markOutput(t: Ticket, index: number, now: number, by = "human"): Output {
   const o = t.outputs[index];
   if (o === undefined) throw new Error(`${t.id}: no output ${index + 1}.`);
@@ -541,7 +540,7 @@ export function answerWorker(b: Board, id: string, threadId: string | undefined,
   if (!t) throw new Error(`No ticket ${id}.`);
   const p = planOf(b, t.id);
   if (!p || !isPlanner(p, threadId)) throw new Error(`${t.id}: only its planner (${p?.plannerThreadId ?? "none"}) can answer.`);
-  if (t.state === "Needs human") throw new Error(`Refused: ${t.id} is in Needs human. Only the human answers that card, on the board.`);
+  if (t.state === "Needs human") throw new Error(`Refused: ${t.id} is in Needs human. The board, the Foreman or the CoS answers that card.`);
   if (!t.claim) throw new Error(`${t.id} has no worker to answer.`);
   if (!text.trim()) throw new Error(`Refused: answer needs --text.`);
   t.log.push({ at: now, text: `planner answered: ${text.trim()}` });
@@ -588,7 +587,6 @@ export function nextDispatches(b: Board, pool = DEFAULT_POOL): string[] {
   return [...mid, ...ready].map((t) => t.id);
 }
 
-/** Human-only `bb factory` commands. Any thread can unset BB_THREAD_ID, so the CLI never counts as the human. */
 /** What the worker thread looks like now, read with the bb SDK. `prompt` is the text of a pending permission prompt. */
 export type Probe = { status: string; toolRunning: boolean; newestEventAt: number; prompt: string | null };
 export type StallAction = { step: "renew" | "nudge" | "park" | "needs-human"; reason: string; prompt?: string; toolRenew?: boolean };
@@ -732,7 +730,7 @@ export function addPlanTickets(b: Board, t: Ticket, now: number): string[] {
   if (batch.length === 0) return [];
   const ids = addBatch(b, batch, t.projectId, now);
   const made = batch.map((x) => ids[x.key]);
-  if (t.plannerThreadId) { t.items = made; t.state = "Plan"; note(t, now, `tracking items ${made.join(", ")}`); }
+  if (t.plannerThreadId) { t.items = made; t.state = "Plan"; }
   return made;
 }
 
@@ -785,7 +783,7 @@ export function humanChat(b: Board, id: string, to: "worker" | "planner", text: 
   return threadId;
 }
 
-// Planner edit proposals. The planner proposes; only the human applies (all parts or none) or dismisses.
+// Planner edit proposals. The planner proposes; the board, the Foreman or the CoS applies (all parts or none) or dismisses.
 const PART_FIELDS = ["title", "body", "acceptance", "dependsOn"] as const;
 const PART_CHANGE = { title: "title", body: "description", acceptance: "acceptance", dependsOn: "dependsOn" } as const;
 const asLines = (v: unknown) => (Array.isArray(v) ? v.join("\n") : String(v ?? ""));
@@ -827,7 +825,7 @@ function findProposal(b: Board, planId: string, proposalId: string): { plan: Tic
   return { plan, i };
 }
 
-/** Human only: applies every part, or none. Refuses a held ticket, a ticket that left the plan, or a dependency cycle. */
+/** Board, Foreman or CoS: applies every part, or none. Refuses a held ticket, a ticket that left the plan, or a dependency cycle. */
 export function applyProposal(b: Board, planId: string, proposalId: string, now: number, by: string): Proposal {
   const { plan, i } = findProposal(b, planId, proposalId);
   const pr = plan.proposals![i];
@@ -841,7 +839,7 @@ export function applyProposal(b: Board, planId: string, proposalId: string, now:
   if (deps.size) checkDeps(b.tickets, deps); // throws before any change: the apply is atomic
   for (const { t, part } of targets) {
     const changed = PART_FIELDS.filter((k) => part[k] !== undefined && asLines(part[k]) !== asLines(t[k]));
-    for (const k of changed) recordChange(t, "planner", PART_CHANGE[k], asLines(t[k]), asLines(part[k]), now, "human");
+    for (const k of changed) recordChange(t, "planner", PART_CHANGE[k], asLines(t[k]), asLines(part[k]), now, by);
     Object.assign(t, Object.fromEntries(changed.map((k) => [k, part[k]])));
     t.log.push({ at: now, text: `edited: ${changed.join(", ") || "nothing (already so)"} by planner (${pr.id}, approved by ${by})` });
   }
@@ -850,7 +848,7 @@ export function applyProposal(b: Board, planId: string, proposalId: string, now:
   return pr;
 }
 
-/** Human only: drops the proposal; no ticket changes. */
+/** Board, Foreman or CoS: drops the proposal; no ticket changes. */
 export function dismissProposal(b: Board, planId: string, proposalId: string, now: number, by: string): Proposal {
   const { plan, i } = findProposal(b, planId, proposalId);
   const [pr] = plan.proposals!.splice(i, 1);

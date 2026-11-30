@@ -11,7 +11,7 @@ import {
   ACTIONS, chatTargets, activeCount, addBatch, DEFAULT_CHECK, isCode, MASKED, addOutput, addPlanTickets, docsProject, applyStall, archiveDue, NUDGE_GRACE_MS, type Probe, stallAction, stallDue, claim, decide, held, heartbeat, insideRoot, isFinal, makeSummary, markOutput, MOVE_TO, moveTicket, prioritize, startNow, DEFAULT_POOL, NEEDS_LIMIT, nextDispatches, plannersDue, planOf, plannerBrief, PLAN_NOTE_LINES, isPlanner, settlePlans, OUTPUT_KINDS, proposePlan, askPlanner, answerWorker, setDrafts, editDraft, markReady, raiseNeeds, workerNeeds, REASONS, reject, setArchived,
   KINDS, serialStore, settle, STATES, startState, stationFor, submit, waitsOn,
   type Action, type BatchItem, type Board, type Evidence, type Kind, type Option, type Output, type Reason, type State, type Ticket,
-  recordChange, type ChangeBy, humanChat, proposeEdit, applyProposal, dismissProposal,
+  recordChange, humanChat, proposeEdit, applyProposal, dismissProposal,
 } from "./lib/factory.ts";
 import { assertReadOnlyGh, readPr, watchPr, type PrRead } from "./lib/shipping.ts";
 import { blockedBy, checkDeps, graphText, parseDeps } from "./lib/deps.ts";
@@ -43,9 +43,9 @@ export const rpcContract = defineRpcContract({
   move: { input: z.object({ id: z.string(), to: z.enum(MOVE_TO) }), output: z.object({ state: z.string() }) },
   /** before: a Ready F-id, or null for first. */
   priority: { input: z.object({ id: z.string(), before: z.string().nullable() }), output: z.object({ ok: z.boolean() }) },
-  /** Human only: a Ready ticket goes first and is unparked, so the next free slot takes it. Refused while blocked. */
+  /** Board, Foreman or CoS: a Ready ticket goes first and is unparked, so the next free slot takes it. Refused while blocked. */
   start_now: { input: z.object({ id: z.string() }), output: z.object({ ok: z.boolean() }) },
-  /** Human only: a message from the ticket window to the claim holder or the planner. Logged on the ticket. */
+  /** Board, Foreman or CoS: a message from the ticket window to the claim holder or the planner. Logged on the ticket. */
   chat: { input: z.object({ id: z.string(), to: z.enum(["worker", "planner"]), text: z.string().max(4000) }), output: z.object({ threadId: z.string() }) },
   handoff: { input: z.null(), output: z.object({ threadId: z.string() }) },
   reload: { input: z.null(), output: z.object({ ok: z.boolean() }) },
@@ -68,14 +68,14 @@ export const rpcContract = defineRpcContract({
       notify: z.boolean().optional() }),
     output: z.object({ state: z.string(), notified: z.string().nullable() }),
   },
-  /** Human only: change one draft item on a Plan ticket. */
+  /** Board, Foreman or CoS: change one draft item on a Plan ticket. */
   edit_draft: {
     input: z.object({ id: z.string(), key: z.string(), title: z.string().optional(), kind: z.enum(KINDS).optional(), repo: z.string().optional(), project: z.string().optional(), dependsOn: z.array(z.string()).optional(), body: z.string().optional() }),
     output: z.object({ ok: z.boolean() }),
   },
-  /** Human only: all drafts of a Plan ticket become Ready tickets at once, or none do. */
+  /** Board, Foreman or CoS: all drafts of a Plan ticket become Ready tickets at once, or none do. */
   mark_ready: { input: z.object({ id: z.string() }), output: z.object({ ids: z.array(z.string()) }) },
-  /** Human only: apply (all parts or none) or dismiss a planner's edit proposal on Plan ticket `id`. */
+  /** Board, Foreman or CoS: apply (all parts or none) or dismiss a planner's edit proposal on Plan ticket `id`. */
   proposal: { input: z.object({ id: z.string(), proposalId: z.string(), apply: z.boolean() }), output: z.object({ ok: z.literal(true) }) },
 });
 type Edit = { title?: string; body?: string; repo?: string; jira?: string; dependsOn?: string[]; acceptance?: string[] };
@@ -93,10 +93,8 @@ const NOTE_LINES = 10;
 const SELF = basename(import.meta.dirname) === "dist" ? dirname(import.meta.dirname) : import.meta.dirname;
 export const RELOAD_COMMAND = `bb plugin build ${SELF} && bb plugin reload factory`;
 type Note = { text: string; at: number };
-/** Who did a human-only action; ticket log lines name it. */
+/** Who did a board action (decide, mark, move, ...); ticket log lines name it. */
 type Actor = "board" | "Foreman" | "CoS";
-/** The CoS acts for the human on the board. */
-const changeBy = (a: Actor): ChangeBy => (a === "Foreman" ? "foreman" : "human");
 const text = (t: string) => [{ type: "text" as const, mentions: [], text: t }];
 
 const MAX_VIEW_FILE = 1024 * 1024;
@@ -242,9 +240,9 @@ const usage = `Usage:
   bb factory note [--set "<text>"]         show or set the Foreman's handoff note (max ${NOTE_LINES} lines; injected in its next session)
   bb factory note <plan-id> [--set "<text>"]  planner: show or set the Plan ticket's handoff note (max ${PLAN_NOTE_LINES} lines)
 
-Only the human changes model and effort settings, on the Factory board.
+Only the Factory board, the Foreman or the CoS changes model and effort settings (RPC; no CLI command).
 Only the board, the Foreman and the Chief of Staff answer Needs human cards (decide), mark outputs final (mark), archive, move and reorder (priority) tickets. Workers are refused.
-Only the human reloads the plugin and clears the Foreman, on the Factory board.
+Only the Factory board, the Foreman or the CoS reloads the plugin and clears the Foreman (RPC; the CLI refuses).
 
 Ready tickets start by themselves (at most the pool size of active workers; set it with "bb factory pool <n>"; no new starts at ${NEEDS_LIMIT} Needs human cards).
 Verify starts after Build. Non-final outputs wait in Shipping (research tickets skip it); Done comes when all are final.`;
@@ -287,7 +285,7 @@ export default async function plugin(bb: BbPluginApi) {
     if (a.scope === "ticket") await store.ticket(a.key, (t) => {
       const before = t.models?.[a.stage]?.[a.field] ?? "inherit";
       applySetting(models, t, "ticket", a.key, a.stage, a.field, a.value);
-      recordChange(t, changeBy(by), "models", `${a.stage} ${a.field} ${before}`, `${a.stage} ${a.field} ${a.value ?? "inherit"}`, Date.now());
+      recordChange(t, by, "models", `${a.stage} ${a.field} ${before}`, `${a.stage} ${a.field} ${a.value ?? "inherit"}`, Date.now());
       t.log.push({ at: Date.now(), text: `${a.stage} ${a.field} set to ${a.value ?? "inherit"}` });
     });
     else {
@@ -414,7 +412,7 @@ export default async function plugin(bb: BbPluginApi) {
     const { t, station, reuse } = await store.write((b) => {
       const t = b.tickets.find((x) => x.id === id.toUpperCase());
       if (t === undefined) throw new Error(`No ticket ${id}. Run "bb factory list".`);
-      if (held(t) && !human) throw new Error(`${t.id} is parked after a Needs human answer. Only the human restarts it, on the Factory board.`);
+      if (held(t) && !human) throw new Error(`${t.id} is parked after a Needs human answer. The CLI does not restart it. Use the Start button on the Factory board (the dispatch RPC: board, Foreman or CoS).`);
       const blocked = stationFor(t) === "verify" ? [] : blockedBy(t, b.tickets);
       if (blocked.length) throw new Error(`${t.id} is blocked by ${blocked.join(", ")}. It starts when they are Done.`);
       if (human) { t.parked = false; t.needsInRow = 0; }
@@ -570,7 +568,7 @@ export default async function plugin(bb: BbPluginApi) {
       const asText = (v: unknown) => (Array.isArray(v) ? v.join("\n") : String(v ?? ""));
       for (const k of changed) {
         const field = ({ title: "title", body: "description", dependsOn: "dependsOn", acceptance: "acceptance" } as const)[k as "title"];
-        if (field) recordChange(t, changeBy(by), field, asText(t[k]), asText(next[k]), now); // repo and jira stay in the log only
+        if (field) recordChange(t, by, field, asText(t[k]), asText(next[k]), now); // repo and jira stay in the log only
       }
       Object.assign(t, Object.fromEntries(changed.map((k) => [k, next[k]])));
       t.log.push({ at: now, text: `edited: ${changed.join(", ")} by ${by}` });
@@ -604,17 +602,17 @@ export default async function plugin(bb: BbPluginApi) {
       if (t === undefined) throw new Error(`No ticket ${id}.`);
       holder = t.claim?.threadId ?? null;
       const o = decide(t, index, Date.now());
-      t.log.push({ at: Date.now(), text: `decided "${o.label}" by ${by}` });
-      if (o.to === "Done" && t.plan) addPlanTickets(b, t, Date.now()); // approval: items become Ready tickets
+      const made = o.to === "Done" && t.plan ? addPlanTickets(b, t, Date.now()) : []; // approval: items become Ready tickets
+      t.log.push({ at: Date.now(), text: `${by} chose "${o.label}" -> ${t.state}${t.state === "Plan" && made.length ? ` (tracking ${made.join(", ")})` : ""}` });
       return { o, t: structuredClone(t) };
     });
-    if (t.plannerThreadId && t.state !== "Dropped") await say(t.plannerThreadId, `Human decision on ${t.id}: "${o.label}" -> ${t.state}.${t.items?.length ? ` Items: ${t.items.join(", ")}.` : ""}`);
+    if (t.plannerThreadId && t.state !== "Dropped") await say(t.plannerThreadId, `Decision by ${by} on ${t.id}: "${o.label}" -> ${t.state}.${t.items?.length ? ` Items: ${t.items.join(", ")}.` : ""}`);
     if (holder !== null && o.to === "Dropped") void archiveWorkers(t, holder);
     else if (holder !== null) {
       const resumed = t.claim?.threadId === holder;
       await say(holder, resumed
-        ? `Human decision on ${t.id}: "${o.label}". You still hold the claim; continue.`
-        : `Human decision on ${t.id}: "${o.label}" -> ${o.to}. Your claim is released; stop work on ${t.id}.`);
+        ? `Decision by ${by} on ${t.id}: "${o.label}". You still hold the claim; continue.`
+        : `Decision by ${by} on ${t.id}: "${o.label}" -> ${o.to}. Your claim is released; stop work on ${t.id}.`);
     }
     return t;
   }
@@ -792,7 +790,7 @@ export default async function plugin(bb: BbPluginApi) {
     lastBoard = b;
   }
 
-  /** Who may do a human-only action: the board (an RPC from a client), the Foreman or the CoS thread (the CLI). */
+  /** Who may do a board action: the board (an RPC from a client), the Foreman or the CoS thread (the CLI). */
   const actor = async (ctx: { threadId?: string; experimental_caller?: ExperimentalPluginRpcHandlerContext["experimental_caller"] }, what: string): Promise<Actor> => {
     // An RPC call carries no thread id; the SDK tells only "plugin" from "client" (the app, the bb CLI, agents).
     // shortcut: a same-user agent that drops its thread id looks like the board; no plugin check can stop that (see F-47 report)
@@ -1090,7 +1088,7 @@ export default async function plugin(bb: BbPluginApi) {
               return JSON.stringify(o);
             }));
             const drafts = await store.write((b) => setDrafts(b, findTicket(b, id), ctx.threadId, items, now));
-            return ok(drafts, `${id.toUpperCase()} has ${drafts.length} draft${drafts.length === 1 ? "" : "s"}: ${drafts.map((d) => d.key).join(", ")}. The human marks them ready on the board.`);
+            return ok(drafts, `${id.toUpperCase()} has ${drafts.length} draft${drafts.length === 1 ? "" : "s"}: ${drafts.map((d) => d.key).join(", ")}. The board, the Foreman or the CoS marks them ready.`);
           }
           case "edit": {
             if (!id) break;
