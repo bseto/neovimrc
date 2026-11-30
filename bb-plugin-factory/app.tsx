@@ -7,7 +7,7 @@ import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { Input } from "@/components/ui/input";
 import { cn } from "@/lib/utils";
-import { archivedFrom, artifactIndex, stampAt } from "./lib/stamp";
+import { archivedFrom, artifactIndex, stampAt, toDo } from "./lib/stamp";
 import { blockedBy } from "./lib/deps";
 import { chip, EFFORTS, MODELS, modelLabel, projectKey, repoTagOf, resolve, STAGE_LABEL, STAGES } from "./lib/models";
 import type { Stage } from "./lib/models";
@@ -165,7 +165,7 @@ function headline(t: Ticket, s: FactoryState): string {
   if (t.needs) return `Waiting on user: ${t.needs.ask}`;
   if (t.state === "Dropped") return `Dropped: ${t.title}`;
   if (t.parked && t.state !== "Done") return `To do: press Start to restart ${t.title}`;
-  if (t.state === "Ready") return t.rework ? `Waiting on builder: rework ${t.title}` : `Waiting on a free slot: ${t.title}`;
+  if (t.state === "Ready") return t.rework ? `Waiting on builder: rework ${t.title}` : `To do: ${toDo(t.body) || t.title}`;
   if (t.state === "Verify") return `Waiting on verifier: ${t.title}`;
   if (t.state === "Shipping") return `Waiting on ${s.waits[t.id] === "Byron" ? "user" : "others"}: ship ${t.title}`;
   return `${t.state}: ${t.title}`;
@@ -258,7 +258,7 @@ function TicketCard({ t, s, now, act, openModels }: { t: Ticket; s: FactoryState
             {t.claim ? `working ${ago(now - t.claim.since)}` : stampAt(t) === null ? "-" : `${t.state === "Ready" ? "Queued" : t.state === "Done" ? "Done" : "Changed"} ${ago(now - stampAt(t)!)}${t.state === "Ready" ? "" : " ago"}`}
           </span>
         )}
-        {t.state === "Done" && !open ? null : <span className="w-full truncate font-semibold leading-snug text-foreground">{headline(t, s)}</span>}
+        {t.state === "Done" && !open ? null : <span className={cn("w-full leading-snug text-foreground", t.state === "Ready" && !t.summary ? "line-clamp-3" : "truncate font-semibold")}>{headline(t, s)}</span>}
       </button>
       <div className="flex min-w-0 flex-wrap items-center gap-1 text-[10px]">
         <span className="inline-flex border border-input">
@@ -268,6 +268,7 @@ function TicketCard({ t, s, now, act, openModels }: { t: Ticket; s: FactoryState
         {t.state === "Done" && commitOf(t) ? <span className="fx-mono bg-secondary px-1.5 py-0.5" style={{ color: "var(--cos-ac)" }} title="Commit">{commitOf(t)}</span> : null}
         {Object.keys(t.models ?? {}).map((st) => <span key={st} className="border border-dashed px-1.5 py-0.5" style={{ color: "var(--cos-ac)", borderColor: "var(--cos-ac)" }}>Override: {STAGE_LABEL[st as Stage] ?? st}</span>)}
         {stage ? <span className="text-muted-foreground" title="Resolved: ticket > project > repo > column">{chip(resolve(s.models, t, stage))}</span> : null}
+        {t.id === s.tickets.find((x) => x.state === "Ready" && !blockedBy(x, s.tickets).length)?.id ? <span className="border px-1.5 py-0.5" style={{ color: "var(--cos-ac)", borderColor: "var(--cos-ac)" }} title="The next ticket a free slot pulls">Next</span> : null}
         {(t.state === "Plan" || t.state === "Ready") && blockedBy(t, s.tickets).length ? (
           <span className="border px-1.5 py-0.5" style={{ color: "var(--fx-needs)", borderColor: "var(--fx-needs)" }} title="Starts when these are Done">
             Blocked by{" "}
@@ -668,7 +669,7 @@ function FloorView({ s, now, rpc, report, refetch }: { s: FactoryState; now: num
   const { pool, active } = s.limits;
   const setPool = (n: number) => { if (n >= 1 && n <= 50) void rpc.call("set_pool", { size: n }).then(refetch, report); };
   const stack = (label: string, count: number, col: string, body: ReactNode) => (
-    <div className="flex min-w-0 shrink-0 flex-col gap-2 md:w-[230px] md:shrink-0" style={colAccent(col)}>
+    <div className="flex min-w-0 shrink-0 flex-col gap-2 md:w-[200px] md:shrink-0" style={colAccent(col)}>
       <div className="flex items-baseline justify-between"><span className="fx-label" style={{ color: "var(--cos-ac)" }}>{label}</span><span className="fx-head text-2xl font-bold" style={{ fontFamily: "var(--fx-head)", color: "var(--cos-ac)" }}>{count}</span></div>
       <div className="cos-card relative flex min-h-[150px] flex-col gap-1.5 border bg-card p-3 text-xs" style={{ borderColor: "var(--cos-ac)", boxShadow: "4px 4px 0 -1px var(--background), 4px 4px 0 0 var(--cos-ac), 8px 8px 0 -1px var(--background), 8px 8px 0 0 var(--cos-ac)" }}>
         <Corners />{body}
@@ -699,7 +700,7 @@ function FloorView({ s, now, rpc, report, refetch }: { s: FactoryState; now: num
             <div className="mt-auto text-muted-foreground">{active >= pool ? "Waits for a free slot" : "Starts now"}</div>
           </>
         ) : <div className="m-auto text-muted-foreground">Nothing ready</div>)}
-        <div className="grid min-w-0 flex-1 grid-cols-1 gap-3 md:grid-cols-[repeat(auto-fit,minmax(230px,1fr))]">
+        <div className="grid min-w-0 flex-1 grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-4">
           {LANES.map((l) => {
             const items = l.col === "Shipping" ? [] : s.tickets.filter((t) => t.state === l.col && t.claim !== null);
             const agents = l.col === "Shipping" ? 1 : items.length;
@@ -709,7 +710,7 @@ function FloorView({ s, now, rpc, report, refetch }: { s: FactoryState; now: num
                 <h3 className="flex items-center gap-2 px-1" style={{ color: "var(--cos-ac)" }}>
                   <span className="inline-block h-2.5 w-2.5 shrink-0" style={{ background: "var(--cos-ac)" }} />
                   <span className="fx-title whitespace-nowrap text-base">{l.label}</span>
-                  <span className="text-[11px] text-muted-foreground">{agents} {l.noun}{agents === 1 ? "" : "s"}{l.col === "Shipping" ? ` · watching ${s.tickets.filter((t) => t.state === "Shipping" || (t.state === "Needs human" && t.needs?.from === "Shipping")).length}` : ""}</span>
+                  <span className="min-w-0 truncate whitespace-nowrap text-[11px] text-muted-foreground">{agents} {l.noun}{agents === 1 ? "" : "s"}{l.col === "Shipping" ? ` · ${s.tickets.filter((t) => t.state === "Shipping" || (t.state === "Needs human" && t.needs?.from === "Shipping")).length} watched` : ""}</span>
                   {l.stage ? (
                     <button type="button" aria-label={`${l.label} lane settings`} aria-expanded={panel === l.col} className="ml-auto p-1 text-muted-foreground hover:text-foreground" onClick={() => setPanel(panel === l.col ? null : l.col)}>
                       <Icon name="SlidersHorizontal" className="size-3.5" />

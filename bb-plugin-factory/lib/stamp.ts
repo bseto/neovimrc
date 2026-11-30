@@ -14,3 +14,9 @@ export function artifactIndex(t: { outputs: { kind: string; link: string }[] }):
 export function archivedFrom(t: { log: { text: string }[] }): "Done" | "Dropped" {
   return [...t.log].reverse().find((e) => e.text.startsWith("archived"))?.text === "archived from Dropped" ? "Dropped" : "Done";
 }
+
+/** The body's "To do:" line, else its first sentence. */
+export function toDo(body: string): string {
+  const line = /^\s*to do:\s*(.+)$/im.exec(body)?.[1] ?? body.trim();
+  return (/^.*?[.!?](?=\s|$)/s.exec(line)?.[0] ?? line).replace(/\s+/g, " ").trim();
+}

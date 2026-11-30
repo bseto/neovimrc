@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { mkdtemp, mkdir, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { artifactIndex, stampAt } from "./stamp.ts";
+import { artifactIndex, stampAt, toDo } from "./stamp.ts";
 import { activeCount, addBatch, addOutput, addPlanTickets, ticketKey, TICKET_MAX_BYTES, MASKED, applyStall, archiveDue, proposePlan, startState, claim, decide, DROP, insideRoot, makeSummary, markOutput, moveTicket, nextDispatches, plannersDue, settlePlans, prioritize, raiseNeeds, workerNeeds, reject, serialStore, setArchived, settle, stallAction, stallDue, heartbeat, NUDGE_GRACE_MS, submit, waitsOn, type Board, type Ticket } from "./factory.ts";
 
 const ticket = (): Ticket => ({
@@ -591,4 +591,11 @@ test("planner: the Plan ticket moves to Done when all items are Done or Dropped"
   assert.equal(plan.state, "Done");
   assert.ok(archiveDue(plan.state)); // the server archives the planner thread (archiveWorkers includes plannerThreadId)
   assert.deepEqual(settlePlans({ nextId: 2, tickets: [{ ...ticket(), state: "Plan" }] }, 3), []); // no items yet: stays
+});
+
+test("toDo: the body's To do line, else its first sentence", () => {
+  assert.equal(toDo("Context here.\nTo do: add kebabCase to src/text.js. Then tests."), "add kebabCase to src/text.js.");
+  assert.equal(toDo("Compare f20.png with the mockup. Fix three things."), "Compare f20.png with the mockup.");
+  assert.equal(toDo("no period at all"), "no period at all");
+  assert.equal(toDo(""), "");
 });
