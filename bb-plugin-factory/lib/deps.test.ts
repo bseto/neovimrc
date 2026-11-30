@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { blockedBy, checkDeps, findCycle, graphOf, graphText, parseDeps, topoOrder, type DepNode } from "./deps.ts";
-import { addBatch, nextDispatches, type Board, type Ticket } from "./factory.ts";
+import { addBatch, nextDispatches, plannersDue, type Board, type Ticket } from "./factory.ts";
 
 const n = (id: string, dependsOn: string[] = [], state = "Ready"): DepNode => ({ id, state, dependsOn, log: [] });
 const mk = (id: string, dependsOn: string[] = [], state: Ticket["state"] = "Ready"): Ticket => ({
@@ -41,8 +41,10 @@ test("auto-dispatch never starts a blocked ticket, and starts it once the depend
   assert.deepEqual(nextDispatches(b, 5), ["F-1"]);
   b.tickets[0].state = "Done";
   assert.deepEqual(nextDispatches(b, 5), ["F-2"]);
+  assert.deepEqual(plannersDue(b), []); // a blocked Plan ticket gets no planner either
   b.tickets[1].state = "Done";
-  assert.deepEqual(nextDispatches(b, 5), ["F-3"]);
+  assert.deepEqual(plannersDue(b), ["F-3"]); // Plan tickets start a planner, not a pool worker
+  assert.deepEqual(nextDispatches(b, 5), []);
 });
 
 test("batch add: local keys become ids; any bad item or cycle adds nothing", () => {

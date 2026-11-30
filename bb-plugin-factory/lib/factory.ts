@@ -65,6 +65,10 @@ export type Ticket = {
   dependsOn?: string[];
   /** Plan ticket: the proposed breakdown, added as Ready tickets when the human approves. */
   plan?: PlanItem[];
+  /** Plan ticket: its planner thread. It holds no claim and no pool slot; archived when the Plan ticket is Done. */
+  plannerThreadId?: string | null;
+  /** Plan ticket: the ids its approved plan added. All Done or Dropped -> the Plan ticket is Done. */
+  items?: string[];
   handoff: string;
   summary: Summary | null;
   evidence: Evidence[];
@@ -206,7 +210,7 @@ const DROP_LABEL = /\b(drop|abandon)/i;
 /** Options may return to the paused state, or send the ticket to Ready or Verify; never straight to Done. The plugin adds Drop. */
 // A worker raises a card only while it holds the claim; the system callers use raiseNeeds directly.
 export function workerNeeds(t: Ticket, threadId: string | undefined, n: Omit<NeedsHuman, "from" | "at">, now: number): void {
-  holder(t, threadId);
+  if (!isPlanner(t, threadId)) holder(t, threadId);
   raiseNeeds(t, n, now);
 }
 
@@ -239,8 +243,8 @@ export function raiseNeeds(t: Ticket, n: Omit<NeedsHuman, "from" | "at">, now: n
 
 /** Plan worker: validates the items, stores them and raises the one approval card. Approve -> items become Ready tickets. */
 export function proposePlan(t: Ticket, threadId: string | undefined, raw: string[], now: number, b: Board = { nextId: 1, tickets: [t] }): PlanItem[] {
-  const c = holder(t, threadId);
-  if (c.station !== "plan") throw new Error(`${t.id}: only a plan worker can propose.`);
+  if (!isPlanner(t, threadId) && holder(t, threadId).station !== "plan") throw new Error(`${t.id}: only a plan worker can propose.`);
+  if (t.items?.length) throw new Error(`${t.id}: the plan is already approved (${t.items.join(", ")}).`);
   if (raw.length === 0) throw new Error(`${t.id}: give at least one --item '{"title":"..","kind":"${ITEM_KINDS.join("|")}","repo":"/abs/path","acceptance":".."}'.`);
   const items = raw.map((r, i) => {
     let o: Record<string, unknown>;
@@ -383,6 +387,20 @@ export function markOutput(t: Ticket, index: number, now: number, by = "human"):
   return o;
 }
 
+export const isPlanner = (t: Ticket, threadId: string | undefined) => threadId !== undefined && t.plannerThreadId === threadId;
+
+/** Plan tickets that need a planner thread now. Planners are outside the pool and never claimed. */
+export const plannersDue = (b: Board) =>
+  b.tickets.filter((t) => t.state === "Plan" && !t.plannerThreadId && t.claim === null && !held(t) && blockedBy(t, b.tickets).length === 0).map((t) => t.id);
+
+/** A Plan ticket whose items are all Done or Dropped (or archived) moves to Done. Returns the ids it moved. */
+export function settlePlans(b: Board, now: number): string[] {
+  const over = (id: string) => ["Done", "Dropped", "Archived"].includes(b.tickets.find((x) => x.id === id)?.state ?? "Done");
+  const done = b.tickets.filter((t) => t.state === "Plan" && t.items?.length && t.items.every(over));
+  for (const t of done) { t.state = "Done"; note(t, now, "all plan items Done or Dropped -> Done"); }
+  return done.map((t) => t.id);
+}
+
 /** Workers that hold a slot: claimed Plan, Build or Verify tickets, and claimed tickets paused in Needs human. */
 export const activeCount = (b: Board) => b.tickets.filter((t) => t.claim !== null && (t.state === "Plan" || t.state === "Build" || t.state === "Verify" || t.state === "Needs human")).length;
 
@@ -395,7 +413,7 @@ export function nextDispatches(b: Board, pool = DEFAULT_POOL): string[] {
   // One active code ticket per repo: workers share the repo's working tree. Other kinds do not lock it.
   const used = new Set(b.tickets.filter((t) => isCode(t) && (t.state === "Build" || t.state === "Verify" || (t.state === "Needs human" && t.claim !== null))).map((t) => t.repo));
   const go = (t: Ticket) => !held(t) && blockedBy(t, b.tickets).length === 0;
-  const mid = free.filter((t) => (t.state === "Verify" || t.state === "Plan") && go(t)).slice(0, room);
+  const mid = free.filter((t) => t.state === "Verify" && go(t)).slice(0, room); // Plan tickets get a planner instead (plannersDue)
   const ready = free
     .filter((t) => t.state === "Ready" && go(t))
     .sort((x, y) => Number(y.rework) - Number(x.rework)) // stable: equal tickets keep board order, which "bb factory priority" sets
@@ -542,12 +560,14 @@ export function serialStore(kv: { get<T>(k: string): Promise<T | undefined>; set
 const planBatch = (t: Ticket, items: PlanItem[]): BatchItem[] =>
   items.map((x, i) => ({ key: x.key ?? `${i + 1}`, title: x.title, repo: x.repo, kind: x.kind, jira: t.jira, dependsOn: x.dependsOn, body: `Kind: ${x.kind}\nPlanned from ${t.jira ?? t.id}.\n\nAcceptance: ${x.acceptance}` }));
 
-/** Approved plan: all items and their dependsOn become Ready tickets in one addBatch. The plan ticket is Done (decide moved it). */
+/** Approved plan: all items and their dependsOn become Ready tickets in one addBatch. With a planner the Plan ticket stays in Plan and tracks them; else it is Done (decide moved it). */
 export function addPlanTickets(b: Board, t: Ticket, now: number): string[] {
   const batch = planBatch(t, t.plan ?? []);
   if (batch.length === 0) return [];
   const ids = addBatch(b, batch, t.projectId, now);
-  return batch.map((x) => ids[x.key]);
+  const made = batch.map((x) => ids[x.key]);
+  if (t.plannerThreadId) { t.items = made; t.state = "Plan"; note(t, now, `tracking items ${made.join(", ")}`); }
+  return made;
 }
 
 /** One item of a batch add. `key` is a local name other items use in dependsOn before ids exist; F-ids point at existing tickets. */

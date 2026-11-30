@@ -8,7 +8,7 @@ import { basename, dirname, isAbsolute, join } from "node:path";
 import { defineRpcContract, type BbPluginApi, type ExperimentalPluginRpcHandlerContext } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import {
-  ACTIONS, activeCount, addBatch, DEFAULT_CHECK, isCode, MASKED, addOutput, addPlanTickets, docsProject, applyStall, archiveDue, NUDGE_GRACE_MS, type Probe, stallAction, stallDue, claim, decide, held, heartbeat, insideRoot, isFinal, makeSummary, markOutput, MOVE_TO, moveTicket, prioritize, DEFAULT_POOL, NEEDS_LIMIT, nextDispatches, OUTPUT_KINDS, proposePlan, raiseNeeds, workerNeeds, REASONS, reject, setArchived,
+  ACTIONS, activeCount, addBatch, DEFAULT_CHECK, isCode, MASKED, addOutput, addPlanTickets, docsProject, applyStall, archiveDue, NUDGE_GRACE_MS, type Probe, stallAction, stallDue, claim, decide, held, heartbeat, insideRoot, isFinal, makeSummary, markOutput, MOVE_TO, moveTicket, prioritize, DEFAULT_POOL, NEEDS_LIMIT, nextDispatches, plannersDue, settlePlans, OUTPUT_KINDS, proposePlan, raiseNeeds, workerNeeds, REASONS, reject, setArchived,
   KINDS, serialStore, settle, STATES, startState, stationFor, submit, waitsOn,
   type Action, type BatchItem, type Board, type Evidence, type Kind, type Option, type Output, type Reason, type State, type Ticket,
 } from "./lib/factory.ts";
@@ -206,8 +206,8 @@ const usage = `Usage:
                     --option "<label> | <what happens next> | <Ready|Build|Verify>[ | <${ACTIONS.join("|")}>]"... [--step <how-to>]...
                     --headline "<Done|To do|Waiting on X|Failed>: <one sentence>" [--bullet <fact>]...(max 4)
   bb factory output <id> <${OUTPUT_KINDS.join("|")}> [<link>] [--reason <text>]  worker: record what the ticket made
-  bb factory plan <JIRA-KEY> --repo <path> [--body <text>]  add a Plan ticket; a plan worker splits the Jira issue into items
-  bb factory propose <id> --item <json>...  plan worker: propose items {title,kind,repo,acceptance,key?,dependsOn?:[key|F-id]}; set key/dependsOn when order matters; raises the one approval card
+  bb factory plan <JIRA-KEY> --repo <path> [--body <text>]  add a Plan ticket; its planner thread (no pool slot) splits the Jira issue into items
+  bb factory propose <id> --item <json>...  planner: propose items {title,kind,repo,acceptance,key?,dependsOn?:[key|F-id]}; set key/dependsOn when order matters; raises the one approval card
   bb factory move <id> --to <Plan|Ready|Dropped>  move a ticket no worker holds; --to Dropped also stops a held one
   bb factory priority <id> --first|--before <F-id>  change which Ready ticket starts first
   bb factory pool [<n>]                    show or set the pool size: max active workers (default ${DEFAULT_POOL})
@@ -303,13 +303,14 @@ export default async function plugin(bb: BbPluginApi) {
       else if (t.state === "Done" || t.state === "Dropped") tell(`${t.id} ${t.state}.`);
       if (archiveDue(t.state)) void archiveWorkers(t);
     }
+    if (settlePlans(structuredClone(b), 0).length) void store.write((x) => settlePlans(x, Date.now()));
     void pump();
   }
 
   // shortcut: threads still busy when archive is due are archived on their next idle event; lost on a plugin restart.
   const archiveLater = new Set<string>();
   async function archiveWorkers(t: Ticket, also: string | null = null) {
-    const ids = new Set([also, t.builderThreadId, ...t.evidence.map((e) => e.threadId)].filter((x): x is string => !!x && !x.startsWith("pending-")));
+    const ids = new Set([also, t.builderThreadId, t.plannerThreadId, ...t.evidence.map((e) => e.threadId)].filter((x): x is string => !!x && !x.startsWith("pending-")));
     for (const threadId of ids) {
       const th = await bb.sdk.threads.get({ threadId }).catch(() => null);
       if (th === null || th.archivedAt !== null) continue;
@@ -330,7 +331,14 @@ export default async function plugin(bb: BbPluginApi) {
     try {
       for (;;) {
         again = false;
-        const id = nextDispatches(await store.read(), pool).find((x) => Date.now() - (failed.get(x) ?? 0) > FAIL_BACKOFF);
+        const board = await store.read();
+        for (const p of plannersDue(board).filter((x) => Date.now() - (failed.get(x) ?? 0) > FAIL_BACKOFF)) {
+          void ensurePlanner(p).then(() => failed.delete(p), (e) => {
+            if (!failed.has(p)) tell(`${p} planner start failed: ${errText(e)}`);
+            failed.set(p, Date.now());
+          });
+        }
+        const id = nextDispatches(board, pool).find((x) => Date.now() - (failed.get(x) ?? 0) > FAIL_BACKOFF);
         if (id === undefined) {
           if (again) continue;
           break;
@@ -360,6 +368,11 @@ export default async function plugin(bb: BbPluginApi) {
 
   /** `human` is true only for the board's Start button; it alone restarts a held ticket. */
   async function dispatch(id: string, human = false, by?: Actor): Promise<string> {
+    const cur = (await store.read()).tickets.find((x) => x.id === id.toUpperCase());
+    if (cur?.state === "Plan" && cur.claim === null) {
+      if (human) await store.ticket(id, (x) => { x.parked = false; x.needsInRow = 0; if (by) x.log.push({ at: Date.now(), text: `opened by ${by}` }); });
+      return ensurePlanner(id);
+    }
     const pending = `pending-${randomUUID().slice(0, 8)}`;
     const { t, station, reuse } = await store.write((b) => {
       const t = b.tickets.find((x) => x.id === id.toUpperCase());
@@ -380,30 +393,10 @@ export default async function plugin(bb: BbPluginApi) {
       return reuse;
     }
     try {
-      const foreman = await ensureForeman().catch(() => null);
-      // shortcut: git SHA is read from the worker's cwd on the bb server, so workers must share its disk; picks the first connected host. Store a hostId per ticket for multi-machine setups.
-      const host = (await bb.sdk.hosts.list()).find((h) => h.status === "connected");
-      if (host === undefined) throw new Error("No connected host for the worker.");
-      // A worker in a repo folder must belong to the project that owns that folder (a personal project cannot use a path workspace).
-      const owner = (await bb.sdk.projects.list({ includePersonal: true }))
-        .flatMap((p) => p.sources.map((s) => ({ id: p.id, path: s.path })))
-        .filter((s) => t.repo === s.path || t.repo.startsWith(s.path.endsWith("/") ? s.path : `${s.path}/`))
-        .sort((a, b) => b.path.length - a.path.length)[0];
-      if (owner === undefined) throw new Error(`No bb project contains ${t.repo}. Add it with \`bb project add\`.`);
-      const want = resolve(models, t, station);
-      const thread = await bb.sdk.threads.spawn({
-        projectId: owner.id,
-        environment: { type: "host", hostId: host.id, workspace: { type: "unmanaged", path: t.repo } },
-        title: `${t.id} ${station}: ${t.title}`,
-        prompt: brief(t, station),
-        pluginMetadata: { ticket: t.id, station },
-        model: want.model,
-        reasoningLevel: want.effort,
-        ...(foreman ? { parentThreadId: foreman, parentNotifications: "stuck" as const } : {}),
-      });
+      const thread = await spawnWorker(t, station, `${t.id} ${station}: ${t.title}`, brief(t, station));
       await store.ticket(id, (x) => {
         if (x.claim?.threadId === pending) x.claim.threadId = thread.id;
-        x.log.push({ at: Date.now(), text: `${station} worker ${thread.id} started (${chip(want)})` });
+        x.log.push({ at: Date.now(), text: `${station} worker ${thread.id} started (${thread.chip})` });
       });
       return thread.id;
     } catch (e) {
@@ -415,6 +408,59 @@ export default async function plugin(bb: BbPluginApi) {
       });
       throw e;
     }
+  }
+
+  /** One planner per Plan ticket; one start at a time per ticket, so pump and the board cannot make two. */
+  const planning = new Map<string, Promise<string>>();
+  function ensurePlanner(id: string): Promise<string> {
+    const key = id.toUpperCase();
+    let p = planning.get(key);
+    if (p === undefined) planning.set(key, (p = startPlanner(key).finally(() => planning.delete(key))));
+    return p;
+  }
+  async function startPlanner(id: string): Promise<string> {
+    const t = (await store.read()).tickets.find((x) => x.id === id);
+    if (t === undefined) throw new Error(`No ticket ${id}.`);
+    if (t.plannerThreadId) return t.plannerThreadId;
+    const prompt = [
+      `You are the factory planner for Plan ticket ${t.id}. Follow the factory-worker skill, Plan station.`,
+      "You hold no claim and no pool slot. Do not write code.",
+      `${t.jira ? `Read Jira ${t.jira} (use any Jira tool you have; if you have none, raise a stuck card)` : "There is no Jira key: read the ticket body"}. Split it into items and run "bb factory propose ${t.id} --item <json>..." once.`,
+      "After approval, stay. The plugin archives you when all items are Done or Dropped.",
+      "",
+      detail(t),
+    ].join("\n");
+    const thread = await spawnWorker(t, "plan", `${t.id} planner: ${t.title}`, prompt);
+    await store.ticket(id, (x) => {
+      x.plannerThreadId = thread.id;
+      x.log.push({ at: Date.now(), text: `planner ${thread.id} started (${thread.chip})` });
+    });
+    return thread.id;
+  }
+
+  async function spawnWorker(t: Ticket, station: "plan" | "build" | "verify", title: string, prompt: string): Promise<{ id: string; chip: string }> {
+    const foreman = await ensureForeman().catch(() => null);
+    // shortcut: git SHA is read from the worker's cwd on the bb server, so workers must share its disk; picks the first connected host. Store a hostId per ticket for multi-machine setups.
+    const host = (await bb.sdk.hosts.list()).find((h) => h.status === "connected");
+    if (host === undefined) throw new Error("No connected host for the worker.");
+    // A worker in a repo folder must belong to the project that owns that folder (a personal project cannot use a path workspace).
+    const owner = (await bb.sdk.projects.list({ includePersonal: true }))
+      .flatMap((p) => p.sources.map((s) => ({ id: p.id, path: s.path })))
+      .filter((s) => t.repo === s.path || t.repo.startsWith(s.path.endsWith("/") ? s.path : `${s.path}/`))
+      .sort((a, b) => b.path.length - a.path.length)[0];
+    if (owner === undefined) throw new Error(`No bb project contains ${t.repo}. Add it with \`bb project add\`.`);
+    const want = resolve(models, t, station);
+    const thread = await bb.sdk.threads.spawn({
+      projectId: owner.id,
+      environment: { type: "host", hostId: host.id, workspace: { type: "unmanaged", path: t.repo } },
+      title,
+      prompt,
+      pluginMetadata: { ticket: t.id, station },
+      model: want.model,
+      reasoningLevel: want.effort,
+      ...(foreman ? { parentThreadId: foreman, parentNotifications: "stuck" as const } : {}),
+    });
+    return { id: thread.id, chip: chip(want) };
   }
 
   /** Finds the worker's own tool call in its thread history; the plugin never runs the command. */
@@ -506,6 +552,7 @@ export default async function plugin(bb: BbPluginApi) {
       if (o.to === "Done" && t.plan) addPlanTickets(b, t, Date.now()); // approval: items become Ready tickets
       return { o, t: structuredClone(t) };
     });
+    if (t.plannerThreadId && t.state !== "Dropped") await say(t.plannerThreadId, `Human decision on ${t.id}: "${o.label}" -> ${t.state}.${t.items?.length ? ` Items: ${t.items.join(", ")}.` : ""}`);
     if (holder !== null && o.to === "Dropped") void archiveWorkers(t, holder);
     else if (holder !== null) {
       const resumed = t.claim?.threadId === holder;
@@ -639,7 +686,7 @@ export default async function plugin(bb: BbPluginApi) {
 
   async function state(): Promise<FactoryState> {
     const board = await store.read();
-    const ids = new Set(board.tickets.flatMap((t) => [t.claim?.threadId, t.builderThreadId].filter((x): x is string => !!x && !x.startsWith("pending-"))));
+    const ids = new Set(board.tickets.flatMap((t) => [t.claim?.threadId, t.builderThreadId, t.plannerThreadId].filter((x): x is string => !!x && !x.startsWith("pending-"))));
     const threads: FactoryState["threads"] = {};
     await Promise.all([...ids].map(async (threadId) => {
       const th = await bb.sdk.threads.get({ threadId }).catch(() => null);
@@ -792,7 +839,7 @@ export default async function plugin(bb: BbPluginApi) {
       { name: "needs", summary: "Raise a Needs human card", usage: `bb factory needs <id> --kind <${REASONS.join("|")}> --ask <text> --option "<label>:<state>"... --next <text> --headline "<Done|To do|Waiting on X|Failed>: <one sentence>" [--bullet <fact>]...(max 4)` },
       { name: "output", summary: "Record what the ticket made", usage: `bb factory output <id> <${OUTPUT_KINDS.join("|")}> [<link>] [--reason <text>]` },
       { name: "plan", summary: "Add a Plan ticket for a Jira key", usage: "bb factory plan <JIRA-KEY> --repo <path> [--body <text>]" },
-      { name: "propose", summary: "Plan worker: propose the breakdown", usage: "bb factory propose <id> --item <json>..." },
+      { name: "propose", summary: "Planner: propose the breakdown", usage: "bb factory propose <id> --item <json>..." },
       { name: "decide", summary: "Foreman and Chief of Staff only: answer a Needs human card", usage: "bb factory decide <id> <option number>" },
       { name: "mark", summary: "Foreman and Chief of Staff only: mark an output final", usage: "bb factory mark <id> <output number>" },
       { name: "archive", summary: "Foreman and Chief of Staff only: hide a Done or Dropped ticket", usage: "bb factory archive <id>" },

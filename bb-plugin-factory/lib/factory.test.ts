@@ -4,7 +4,7 @@ import { mkdtemp, mkdir, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { artifactIndex, stampAt } from "./stamp.ts";
-import { addBatch, addOutput, addPlanTickets, ticketKey, TICKET_MAX_BYTES, MASKED, applyStall, archiveDue, proposePlan, startState, claim, decide, DROP, insideRoot, makeSummary, markOutput, moveTicket, nextDispatches, prioritize, raiseNeeds, workerNeeds, reject, serialStore, setArchived, settle, stallAction, stallDue, heartbeat, NUDGE_GRACE_MS, submit, waitsOn, type Board, type Ticket } from "./factory.ts";
+import { activeCount, addBatch, addOutput, addPlanTickets, ticketKey, TICKET_MAX_BYTES, MASKED, applyStall, archiveDue, proposePlan, startState, claim, decide, DROP, insideRoot, makeSummary, markOutput, moveTicket, nextDispatches, plannersDue, settlePlans, prioritize, raiseNeeds, workerNeeds, reject, serialStore, setArchived, settle, stallAction, stallDue, heartbeat, NUDGE_GRACE_MS, submit, waitsOn, type Board, type Ticket } from "./factory.ts";
 
 const ticket = (): Ticket => ({
   id: "F-1", title: "t", body: "", jira: null, repo: "/r", projectId: "p", state: "Ready", claim: null,
@@ -481,9 +481,8 @@ test("plan: items carry key/dependsOn; approve adds them in one batch; unknown k
   assert.deepEqual(b.tickets.find((x) => x.id === "F-20")!.dependsOn, []);
 });
 
-test("plan: Plan tickets are dispatched and requeue to Plan", () => {
+test("plan: a claimed (old) plan worker still requeues to Plan", () => {
   const t = { ...ticket(), state: "Plan" as const };
-  assert.deepEqual(nextDispatches({ nextId: 2, tickets: [t] }), [t.id]);
   claim(t, "p1", 0);
   applyStall(t, { step: "park", reason: "idle" }, 1);
   assert.equal(t.state, "Plan");
@@ -556,4 +555,40 @@ test("priority changes which Ready ticket dispatches first; move rules", () => {
   moveTicket(p, "Plan", 1, "board");
   assert.deepEqual([p.state, p.parked], ["Plan", false]);
   assert.throws(() => moveTicket(p, "Plan", 1, "board"), /cannot move/);
+});
+
+test("planner: Plan tickets get a planner, not a pool slot or a claim", () => {
+  const plan = { ...ticket(), id: "F-1", state: "Plan" as const };
+  const ready = ["F-2", "F-3"].map((id) => ({ ...ticket(), id, repo: `/r/${id}` }));
+  const b: Board = { nextId: 9, tickets: [plan, ...ready] };
+  assert.deepEqual(plannersDue(b), ["F-1"]);
+  assert.deepEqual(nextDispatches(b, 2), ["F-2", "F-3"]); // the Plan ticket takes no slot
+  plan.plannerThreadId = "pl";
+  assert.deepEqual(plannersDue(b), []); // one planner per Plan ticket
+  assert.equal(activeCount(b), 0);
+  assert.deepEqual(nextDispatches(b, 2), ["F-2", "F-3"]);
+  // The planner proposes and raises cards without a claim; other threads cannot.
+  const item = JSON.stringify({ title: "A", kind: "code", repo: "/r/a", acceptance: "ok" });
+  assert.throws(() => proposePlan(plan, "x", [item], 1, b), /only the thread that holds/);
+  proposePlan(plan, "pl", [item], 1, b);
+  assert.equal(plan.claim, null);
+  decide(plan, 0, 2);
+  assert.deepEqual(addPlanTickets(b, plan, 2), ["F-9"]);
+  assert.equal(plan.state, "Plan"); // stays as the PM card
+  assert.deepEqual(plan.items, ["F-9"]);
+  assert.deepEqual(plannersDue(b), []);
+  assert.throws(() => proposePlan(plan, "pl", [item], 3, b), /already approved/);
+});
+
+test("planner: the Plan ticket moves to Done when all items are Done or Dropped", () => {
+  const plan = { ...ticket(), id: "F-1", state: "Plan" as const, plannerThreadId: "pl", items: ["F-2", "F-3"] };
+  const a = { ...ticket(), id: "F-2", state: "Done" as const };
+  const c: Ticket = { ...ticket(), id: "F-3", state: "Build" };
+  const b: Board = { nextId: 4, tickets: [plan, a, c] };
+  assert.deepEqual(settlePlans(b, 1), []);
+  c.state = "Dropped";
+  assert.deepEqual(settlePlans(b, 2), ["F-1"]);
+  assert.equal(plan.state, "Done");
+  assert.ok(archiveDue(plan.state)); // the server archives the planner thread (archiveWorkers includes plannerThreadId)
+  assert.deepEqual(settlePlans({ nextId: 2, tickets: [{ ...ticket(), state: "Plan" }] }, 3), []); // no items yet: stays
 });
