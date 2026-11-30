@@ -1,6 +1,6 @@
 // Pure ticket rules: claims, gates, Needs human and the stall ladder. No bb imports, so node --test runs it.
 import { realpath } from "node:fs/promises";
-import { basename, sep } from "node:path";
+import { sep } from "node:path";
 import { archivedFrom, criteriaVersion } from "./stamp.ts";
 import { blockedBy, checkDeps, parseDeps } from "./deps.ts";
 
@@ -120,9 +120,19 @@ export type Output = { kind: OutputKind; link: string; status: string; final: bo
 /** The check command for the neovimrc repo (the factory's own code). Other repos set theirs in the "checks" setting. */
 export const DEFAULT_CHECK = "cd bb-plugin-factory && npm test && npx tsc --noEmit -p .";
 export const DEFAULT_POOL = 2; // default pool size: max active workers (plan + build + verify)
-/** Where report and doc outputs live: bb-plugin-factory/<project>/docs/<id>-<name>.md; <project> is the folder name of the ticket's repo. */
-export const docsProject = (repo: string) => basename(repo);
-export const artifactPattern = (id: string, repo: string) => new RegExp(`(^|/)bb-plugin-factory/${docsProject(repo).replace(/[.]/g, "\\.")}/docs/${id}-[\\w.-]+\\.md$`);
+/** Research reports that moved from the old local docs folder into the design doc appendix (one-time migration). */
+const MOVED_REPORTS = new Set(["F-11", "F-14", "F-40", "F-47"]);
+/** Rewrites old local report links (bb-plugin-factory/<project>/docs/F-n-*.md) to `<design>#research-f-n`. True if any changed. */
+export function migrateReportLinks(t: Ticket, design: string | undefined): boolean {
+  let changed = false;
+  for (const o of t.outputs) {
+    const id = /\/docs\/(F-\d+)-[\w.-]+\.md$/.exec(o.link)?.[1];
+    if (!design || id === undefined || !MOVED_REPORTS.has(id)) continue;
+    o.link = `${design}#research-${id.toLowerCase()}`;
+    changed = true;
+  }
+  return changed;
+}
 export const NEEDS_LIMIT = 5; // no new starts while this many cards wait
 export const PR_URL = /^https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/\d+$/;
 const INFRA_PR = /^https:\/\/github\.com\/StackAdapt\/infra\/pull\//i;
@@ -445,7 +455,7 @@ export function addOutput(t: Ticket, threadId: string | undefined, kind: string,
   if (kind === "none" ? reason.trim() === "" : link.trim() === "") throw new Error(kind === "none" ? `${t.id}: a "none" output needs --reason.` : `${t.id}: give a link.`);
   if (kind === "pr" && !PR_URL.test(link.trim())) throw new Error(`${t.id}: a pr link must look like https://github.com/<owner>/<repo>/pull/<n>.`);
   const status = ({ pr: "open", commit: "local", jira: "drafted", none: "none" } as Record<string, string>)[kind] ?? "written";
-  if ((kind === "report" || kind === "doc") && !/^https?:\/\//.test(link.trim()) && !artifactPattern(t.id, t.repo).test(link.trim())) throw new Error(`${t.id}: a ${kind} file must be at bb-plugin-factory/${docsProject(t.repo)}/docs/${t.id}-<name>.md.`);
+  if ((kind === "report" || kind === "doc") && !/^https:\/\/\S+$/.test(link.trim())) throw new Error(`${t.id}: a ${kind} must be an https link, for example a design doc section: <design doc url>#research-${t.id.toLowerCase()}.`);
   const o: Output = { kind: kind as OutputKind, link: link.trim(), status, final: false, ...(reason.trim() ? { reason: reason.trim() } : {}), at: now };
   o.final = isFinal(o);
   t.outputs.push(o);

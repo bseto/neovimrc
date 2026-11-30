@@ -8,7 +8,7 @@ import { basename, dirname, isAbsolute, join } from "node:path";
 import { defineRpcContract, type BbPluginApi, type ExperimentalPluginRpcHandlerContext } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import {
-  ACTIONS, chatTargets, activeCount, addBatch, DEFAULT_CHECK, isCode, MASKED, addOutput, addPlanTickets, docsProject, applyStall, archiveDue, NUDGE_GRACE_MS, type Probe, stallAction, stallDue, claim, decide, held, heartbeat, insideRoot, isFinal, refreshDue, makeSummary, markOutput, MOVE_TO, moveTicket, prioritize, startNow, DEFAULT_POOL, NEEDS_LIMIT, nextDispatches, nextPull, plannersDue, planOf, plannerBrief, PLAN_NOTE_LINES, isPlanner, settlePlans, OUTPUT_KINDS, proposePlan, askPlanner, answerWorker, setDrafts, editDraft, markReady, raiseNeeds, workerNeeds, REASONS, reject, setArchived,
+  ACTIONS, chatTargets, activeCount, addBatch, DEFAULT_CHECK, isCode, MASKED, addOutput, addPlanTickets, migrateReportLinks, applyStall, archiveDue, NUDGE_GRACE_MS, type Probe, stallAction, stallDue, claim, decide, held, heartbeat, insideRoot, isFinal, refreshDue, makeSummary, markOutput, MOVE_TO, moveTicket, prioritize, startNow, DEFAULT_POOL, NEEDS_LIMIT, nextDispatches, nextPull, plannersDue, planOf, plannerBrief, PLAN_NOTE_LINES, isPlanner, settlePlans, OUTPUT_KINDS, proposePlan, askPlanner, answerWorker, setDrafts, editDraft, markReady, raiseNeeds, workerNeeds, REASONS, reject, setArchived,
   KINDS, serialStore, settle, STATES, startState, stationFor, submit, waitsOn,
   type Action, type BatchItem, type Board, type Evidence, type Kind, type Option, type Output, type Reason, type State, type Ticket,
   recordChange, checkDesign, humanChat, proposeEdit, applyProposal, dismissProposal, bodyWithChecks, setCriterion, MAX_REASON,
@@ -39,7 +39,7 @@ export const rpcContract = defineRpcContract({
   dispatch: { input: z.object({ id: z.string() }), output: z.object({ threadId: z.string() }) },
   decide: { input: z.object({ id: z.string(), index: z.number().int().min(0) }), output: z.object({ state: z.string() }) },
   evidence_log: { input: z.object({ id: z.string(), evidenceId: z.string() }), output: z.object({ text: z.string() }) },
-  /** Reads one ticket output for the board viewer: a file under the repo or the factory docs folder, or a commit. */
+  /** Reads one ticket output for the board viewer: a file under the repo, or a commit. https links open in the browser instead. */
   output_view: { input: z.object({ id: z.string(), index: z.number().int().min(0) }), output: z.object({ title: z.string(), format: z.enum(["markdown", "text"]), text: z.string() }) },
   foreman_open: { input: z.null(), output: z.object({ threadId: z.string() }) },
   set_pool: { input: z.object({ size: z.number().int().min(1).max(50) }), output: z.object({ size: z.number() }) },
@@ -105,12 +105,11 @@ const MAX_VIEW_FILE = 1024 * 1024;
 const MAX_VIEW_COMMIT = 200 * 1024;
 type View = { title: string; format: "markdown" | "text"; text: string };
 
-/** Reads an output file. Refused unless its real path stays inside the repo or the docs folder (no `..` or symlink escape). */
-export async function readOutputFile(repo: string, docs: string, link: string): Promise<View> {
+/** Reads an output file. Refused unless its real path stays inside the repo (no `..` or symlink escape). */
+export async function readOutputFile(repo: string, link: string): Promise<View> {
   const path = isAbsolute(link) ? link : join(repo, link);
-  let file: string | undefined;
-  for (const root of [repo, docs]) file ??= await insideRoot(root, path).catch(() => undefined);
-  if (file === undefined) throw new Error(`Refused: ${link} is outside the ticket repo and the factory docs folder.`);
+  const file = await insideRoot(repo, path).catch(() => undefined);
+  if (file === undefined) throw new Error(`Refused: ${link} is outside the ticket repo.`);
   if ((await stat(file)).size > MAX_VIEW_FILE) throw new Error(`Refused: ${link} is over 1 MB.`);
   return { title: basename(file), format: /\.(md|markdown)$/i.test(file) ? "markdown" : "text", text: await readFile(file, "utf8") };
 }
@@ -235,7 +234,7 @@ const usage = `Usage:
                     --headline "<Done|To do|Waiting on X|Failed>: <one sentence>" [--bullet <fact>]...(max 4)
   bb factory ask <id> --question "<ends with ?>" --why "<text>"  worker: ask the ticket's planner (no planner: use needs)
   bb factory answer <id> --text "<answer>"  planner only: answer the worker; refused on a Needs human ticket
-  bb factory output <id> <${OUTPUT_KINDS.join("|")}> [<link>] [--reason <text>]  worker: record what the ticket made
+  bb factory output <id> <${OUTPUT_KINDS.join("|")}> [<link>] [--reason <text>]  worker: record what the ticket made; report/doc: https link (research: <design doc>#research-f-<n>)
   bb factory plan <JIRA-KEY> --repo <path> [--body <text>]  add a Plan ticket; its planner thread (no pool slot) splits the Jira issue into items
   bb factory draft <plan-id> --item <json>...  planner only: store drafts {key,title,kind,repo,project?,dependsOn?:[key|F-id],design?,body} on its Plan ticket; body needs Goal, Steps, Acceptance checks; no line over 300 characters
   bb factory propose <id> --item <json>...  planner: propose items {title,kind,repo,acceptance,key?,dependsOn?:[key|F-id],design?}; set key/dependsOn when order matters; no acceptance line over 300 characters; raises the one approval card
@@ -258,9 +257,8 @@ Ready tickets start by themselves (at most the pool size of active workers; set 
 Verify starts after Build. Non-final outputs wait in Shipping (research tickets skip it); Done comes when all are final.
 A ticket whose only non-final outputs are commits goes from Verify to Done; its card shows each commit as local or pushed.`;
 
-// Factory docs under bb-plugin-factory/<project>/docs are untracked by design; they do not make the tree dirty.
 export const isDirty = (cwd: string) =>
-  capture(["git", "status", "--porcelain", "--", ":/", ":(top,exclude)bb-plugin-factory/*/docs/*"], cwd).then((r) => r.exitCode === 0 && r.out.trim() !== "");
+  capture(["git", "status", "--porcelain", "--", ":/"], cwd).then((r) => r.exitCode === 0 && r.out.trim() !== "");
 
 export default async function plugin(bb: BbPluginApi) {
   const settings = bb.settings.define({
@@ -842,7 +840,7 @@ export default async function plugin(bb: BbPluginApi) {
       const t = (await store.read()).tickets.find((x) => x.id === id);
       const o = t?.outputs[index];
       if (t === undefined || o === undefined) throw new Error("No such output.");
-      return o.kind === "commit" ? showCommit(t.repo, o.link) : readOutputFile(t.repo, join(SELF, docsProject(t.repo), "docs"), o.link);
+      return o.kind === "commit" ? showCommit(t.repo, o.link) : readOutputFile(t.repo, o.link);
     },
     set_model: async (a, ctx) => (await setModel(a, await actor(ctx, "set models")), { ok: true }),
     foreman_open: async () => ({ threadId: await ensureForeman() }),
@@ -1293,13 +1291,10 @@ export default async function plugin(bb: BbPluginApi) {
     },
   });
 
-  // One-time move of old report links (bb-plugin-factory/docs/ and plugin-factory/docs/) to the per-project path.
+  // One-time move of old local report links to their design doc appendix sections.
   // Runs last: a store write calls onBoard, which needs everything above to exist.
   for (const t of (await store.read()).tickets) {
-    const old = /\/bb-plugin-factory\/(plugin-factory\/)?docs\//;
-    const to = `/bb-plugin-factory/${docsProject(t.repo)}/docs/`;
-    if (t.outputs.some((o) => old.test(o.link) && !o.link.includes(to))) {
-      await store.ticket(t.id, (x) => x.outputs.forEach((o) => { o.link = o.link.replace(old, to); }));
-    }
+    const design = designDocs[repoTagOf(t)];
+    if (migrateReportLinks(structuredClone(t), design)) await store.ticket(t.id, (x) => void migrateReportLinks(x, design));
   }
 }

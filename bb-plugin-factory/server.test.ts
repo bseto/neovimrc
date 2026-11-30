@@ -340,7 +340,7 @@ test("dispatch passes the resolved model and effort to threads.spawn", async () 
   assert.equal(spawned[0].reasoningLevel, "high");
 });
 
-test("output viewer: files stay inside the repo or docs folder; commits need a hex sha", async () => {
+test("output viewer: files stay inside the repo; commits need a hex sha", async () => {
   const { readOutputFile, showCommit } = await import("./server.ts");
   const { execFileSync } = await import("node:child_process");
   const { mkdir, symlink } = await import("node:fs/promises");
@@ -352,12 +352,14 @@ test("output viewer: files stay inside the repo or docs folder; commits need a h
   await writeFile(join(repo, "notes.txt"), "plain");
   await symlink(join(base, "secret.txt"), join(repo, "link.txt"));
   for (const bad of ["../secret.txt", "link.txt", join(base, "secret.txt"), "/etc/hosts"]) {
-    await assert.rejects(readOutputFile(repo, docs, bad), /Refused/, bad);
+    await assert.rejects(readOutputFile(repo, bad), /Refused/, bad);
   }
   await writeFile(join(repo, "big.txt"), "x".repeat(1024 * 1024 + 1));
-  await assert.rejects(readOutputFile(repo, docs, "big.txt"), /1 MB/);
-  assert.deepEqual(await readOutputFile(repo, docs, join(docs, "F-1-a.md")), { title: "F-1-a.md", format: "markdown", text: "# Title\n" });
-  assert.equal((await readOutputFile(repo, docs, "notes.txt")).format, "text");
+  await assert.rejects(readOutputFile(repo, "big.txt"), /1 MB/);
+  await assert.rejects(readOutputFile(repo, join(docs, "F-1-a.md")), /Refused/); // the old docs folder is no longer readable
+  await writeFile(join(repo, "a.md"), "# Title\n");
+  assert.deepEqual(await readOutputFile(repo, "a.md"), { title: "a.md", format: "markdown", text: "# Title\n" });
+  assert.equal((await readOutputFile(repo, "notes.txt")).format, "text");
 
   for (const bad of ["abc", "--output=/tmp/x", "zzzzzzz", "HEAD", "a".repeat(41)]) await assert.rejects(showCommit(repo, bad), /Refused/, bad);
   const git = (...a: string[]) => execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", ...a], { cwd: repo, encoding: "utf8" }).trim();
@@ -485,15 +487,14 @@ test("own-repo build pass: reload is queued, and no verifier spawns before it", 
   }
 });
 
-test("isDirty ignores bb-plugin-factory/*/docs; any other file is dirty", async () => {
+test("isDirty: any untracked file is dirty, also under bb-plugin-factory/*/docs", async () => {
   const repo = await realpath(await mkdtemp(join(tmpdir(), "factory-dirty-")));
   const sh = (a: string[]) => execFileSync("git", ["-c", "commit.gpgsign=false", "-c", "user.name=t", "-c", "user.email=t@t", ...a], { cwd: repo });
   sh(["init", "-q"]);
   sh(["commit", "-q", "--allow-empty", "-m", "init"]);
   await mkdir(join(repo, "bb-plugin-factory/x/docs"), { recursive: true });
-  await writeFile(join(repo, "bb-plugin-factory/x/docs/F-1-r.md"), "doc");
   assert.equal(await isDirty(repo), false);
-  await writeFile(join(repo, "other.txt"), "x");
+  await writeFile(join(repo, "bb-plugin-factory/x/docs/F-1-r.md"), "doc");
   assert.equal(await isDirty(repo), true);
 });
 

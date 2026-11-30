@@ -4,7 +4,7 @@ import { mkdtemp, mkdir, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { artifactIndex, criteriaVersion, stampAt, toDo } from "./stamp.ts";
-import { activeCount, addBatch, chatTargets, humanChat, addOutput, addPlanTickets, ticketKey, TICKET_MAX_BYTES, MASKED, applyStall, archiveDue, proposePlan, askPlanner, answerWorker, setDrafts, editDraft, markReady, missingHeadings, startNow, planParts, bodyWithChecks, startState, claim, decide, DROP, insideRoot, makeSummary, isFinal, markOutput, moveTicket, refreshDue, nextDispatches, nextPull, plannersDue, planOf, plannerBrief, settlePlans, prioritize, raiseNeeds, workerNeeds, reject, setCriterion, serialStore, setArchived, settle, stallAction, stallDue, heartbeat, NUDGE_GRACE_MS, submit, waitsOn, recordChange, proposeEdit, applyProposal, dismissProposal, type Board, type Ticket } from "./factory.ts";
+import { activeCount, addBatch, chatTargets, humanChat, addOutput, addPlanTickets, migrateReportLinks, ticketKey, TICKET_MAX_BYTES, MASKED, applyStall, archiveDue, proposePlan, askPlanner, answerWorker, setDrafts, editDraft, markReady, missingHeadings, startNow, planParts, bodyWithChecks, startState, claim, decide, DROP, insideRoot, makeSummary, isFinal, markOutput, moveTicket, refreshDue, nextDispatches, nextPull, plannersDue, planOf, plannerBrief, settlePlans, prioritize, raiseNeeds, workerNeeds, reject, setCriterion, serialStore, setArchived, settle, stallAction, stallDue, heartbeat, NUDGE_GRACE_MS, submit, waitsOn, recordChange, proposeEdit, applyProposal, dismissProposal, type Board, type Ticket } from "./factory.ts";
 
 const ticket = (): Ticket => ({
   id: "F-1", title: "t", body: "", jira: null, repo: "/r", projectId: "p", state: "Ready", claim: null,
@@ -58,7 +58,7 @@ test("Verify: commit-only goes to Done; a commit with an open PR, or a non-final
   assert.equal(submit(jira, "v", "", 7), "Shipping");
   const report = verifying();
   addOutput(report, "v", "commit", "abc123", "", 6);
-  addOutput(report, "v", "report", "bb-plugin-factory/r/docs/F-1-x.md", "", 6).final = false;
+  addOutput(report, "v", "report", "https://claude.ai/artifact/d#research-f-1", "", 6).final = false;
   assert.equal(submit(report, "v", "", 7), "Shipping");
 });
 
@@ -107,7 +107,7 @@ test("output gate: valid kinds only, none needs a reason, pr needs a PR URL, onl
   assert.throws(() => addOutput(t, "v", "none", "", " ", 6), /reason/);
   assert.throws(() => addOutput(t, "v", "pr", "https://example.com/x", "", 6), /pull/);
   assert.throws(() => addOutput(t, "x", "report", "/r.md", "", 6), /only the thread/);
-  assert.equal(addOutput(t, "v", "report", "/x/bb-plugin-factory/r/docs/F-1-r.md", "", 6).final, true);
+  assert.equal(addOutput(t, "v", "report", "https://claude.ai/artifact/d#research-f-1", "", 6).final, true);
   assert.equal(addOutput(t, "v", "commit", "abc123", "", 6).final, false);
 });
 
@@ -152,13 +152,28 @@ test("pool size caps active workers; extra Ready tickets wait", () => {
   assert.deepEqual(nextDispatches({ nextId: 9, tickets: [mk("p", "Build", true), mk("v", "Verify"), ...ready] }, 2), ["v"]);
 });
 
-test("report and doc outputs need the per-project docs path", () => {
+test("report and doc outputs must be https links; local paths are refused", () => {
   const t = { ...ticket(), id: "F-12" };
   claim(t, "b", 1);
-  assert.throws(() => addOutput(t, "b", "report", "/x/bb-plugin-factory/docs/F-12-a.md", "", 2), /docs\/F-12-/);
-  assert.throws(() => addOutput(t, "b", "doc", "/x/bb-plugin-factory/r/docs/F-11-a.md", "", 2), /docs\/F-12-/);
-  assert.throws(() => addOutput(t, "b", "report", "/x/bb-plugin-factory/plugin-factory/docs/F-12-a.md", "", 2), /bb-plugin-factory\/r\/docs/); // <project> is the repo folder name
-  assert.equal(addOutput(t, "b", "report", "/x/bb-plugin-factory/r/docs/F-12-pool.md", "", 2).kind, "report");
+  for (const bad of ["/x/bb-plugin-factory/r/docs/F-12-a.md", "bb-plugin-factory/r/docs/F-12-a.md", "http://x/doc#research-f-12"]) {
+    assert.throws(() => addOutput(t, "b", "report", bad, "", 2), /https link.*#research-f-12/, bad);
+  }
+  assert.throws(() => addOutput(t, "b", "doc", "notes.md", "", 2), /https link/);
+  assert.equal(addOutput(t, "b", "report", "https://claude.ai/artifact/d#research-f-12", "", 2).kind, "report");
+});
+
+test("migrateReportLinks maps the four old local reports to their appendix sections", () => {
+  const design = "https://claude.ai/artifact/EKSpJg4EC1k3hKMMxtw7YQ";
+  for (const [id, file] of [["F-11", "agent-pool-and-types"], ["F-14", "archive-done-tickets"], ["F-40", "planner-lifetime-and-cost"], ["F-47", "human-only-rpcs"]]) {
+    const t = { ...ticket(), id, outputs: [{ kind: "report" as const, link: `/Users/b/neovimrc/bb-plugin-factory/neovimrc/docs/${id}-${file}.md`, status: "written", final: true, at: 1 }] };
+    assert.equal(migrateReportLinks(t, design), true);
+    assert.equal(t.outputs[0].link, `${design}#research-${id.toLowerCase()}`);
+    assert.equal(migrateReportLinks(t, design), false); // runs once
+  }
+  const other = { ...ticket(), outputs: [{ kind: "report" as const, link: "/r/bb-plugin-factory/r/docs/F-99-x.md", status: "written", final: true, at: 1 }] };
+  assert.equal(migrateReportLinks(other, design), false); // no appendix section for it
+  const noDoc = { ...ticket(), outputs: [{ kind: "report" as const, link: "/r/bb-plugin-factory/r/docs/F-11-x.md", status: "written", final: true, at: 1 }] };
+  assert.equal(migrateReportLinks(noDoc, undefined), false); // no design doc URL yet: keep the link
 });
 
 test("code and doc tickets lock the repo; research skips Shipping", () => {

@@ -47,7 +47,9 @@ own kv, skills and memory tags.
 - Board actions (answer cards, mark outputs, archive, move, priority, edit,
   start, drafts, pool, models, reload): the board, the Foreman and the Chief
   of Staff may act. Workers, planners and other threads are refused.
-- Outputs (`bb factory output`): pr, report, doc, commit, jira, none. PR status
+- Outputs (`bb factory output`): pr, report, doc, commit, jira, none. Report and
+  doc outputs are https links. A research report is a section `research-f-<n>`
+  under "Appendix: Research" in the project design doc. PR status
   comes from `gh`, commit status from `git` (every 10 min). Non-final outputs
   wait in Shipping. Shipping goes to Done when all are final. A StackAdapt/infra
   PR is final only when applied: the board's Mark button.

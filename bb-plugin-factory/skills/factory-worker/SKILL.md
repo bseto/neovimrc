@@ -85,11 +85,12 @@ bb factory submit F-5 --note "<handoff for the verifier>" \
 5. Fix the failures, commit again, and run the check again until the exit code is 0.
 6. Record each output (what the ticket made):
    `bb factory output <id> <kind> <link>`. Kinds: `pr` (the PR URL), `commit`
-   (the SHA), `report` or `doc` (a file at
-   `bb-plugin-factory/<project>/docs/<id>-<human-readable-name>.md`, for example
-   `bb-plugin-factory/neovimrc/docs/F-11-agent-pool-and-types.md`; `<project>` is the
-   folder name of the ticket's repo (repo `~/neovimrc` gives `neovimrc`); write the file there first; the plugin refuses other paths), `jira` (the key of a drafted
-   comment), or `none --reason "<why no change>"`. The plugin reads PR and
+   (the SHA), `report` or `doc` (an https link; the plugin refuses local paths),
+   `jira` (the key of a drafted comment), or `none --reason "<why no change>"`.
+   A research ticket writes its report as a section under "Appendix: Research"
+   in the project design doc (`bb factory design <tag>` gives the URL). Give the
+   section the id `research-f-<n>` (F-11 gives `research-f-11`). Then record
+   `bb factory output <id> report <design doc url>#research-f-<n>`. The plugin reads PR and
    commit status from gh and git. Do not push or merge unless the ticket says so.
    For a code ticket, record `bb factory output <id> commit <sha>`.
 7. Submit with a handoff note for the verifier: what changed, which files,
