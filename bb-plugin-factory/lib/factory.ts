@@ -451,30 +451,56 @@ export async function insideRoot(root: string, file: string): Promise<string> {
   return f;
 }
 
+/** "board" holds only the ticket order; each ticket is its own kv key, since bb caps one kv value at 256 KB. */
+type BoardIndex = { nextId: number; ids: string[] };
+export const ticketKey = (id: string) => `ticket:${id}`;
+export const TICKET_MAX_BYTES = 200 * 1024;
+const indexOf = (b: Board): BoardIndex => ({ nextId: b.nextId, ids: b.tickets.map((t) => t.id) });
+
 /** Runs writes one at a time, so each read-check-write is atomic within this plugin process. */
 export function serialStore(kv: { get<T>(k: string): Promise<T | undefined>; set(k: string, v: unknown): Promise<void> }, onChange: (b: Board) => void) {
   let chain: Promise<unknown> = Promise.resolve();
-  const read = async () => {
-    const b = (await kv.get<Board>("board")) ?? { nextId: 1, tickets: [] };
-    for (const t of b.tickets) {
+  /** The board plus the JSON each ticket key holds now. An old one-key board ("tickets" array) holds none, so the next write migrates it. */
+  const load = async (): Promise<{ board: Board; stored: Map<string, string>; legacy: boolean }> => {
+    const raw = (await kv.get<Board | BoardIndex>("board")) ?? { nextId: 1, ids: [] };
+    const legacy = "tickets" in raw;
+    const tickets = legacy
+      ? raw.tickets
+      : await Promise.all(raw.ids.map(async (id) => (await kv.get<Ticket>(ticketKey(id))) ?? Promise.reject(new Error(`Board lists ${id} but kv key ${ticketKey(id)} is missing.`))));
+    const stored = new Map(legacy ? [] : tickets.map((t) => [t.id, JSON.stringify(t)]));
+    for (const t of tickets) {
       t.outputs ??= []; // tickets from before outputs existed
       t.summary ??= null; // and from before summaries
       if (t.needs && !t.needs.options.some((o) => o.to === "Dropped")) t.needs.options.push(DROP); // cards from before Drop
     }
-    return b;
+    return { board: { nextId: raw.nextId, tickets }, stored, legacy };
   };
   // shortcut: atomic only inside one plugin process; move to a SQLite transaction if bb ever runs plugins multi-process.
   function write<T>(fn: (b: Board) => T | Promise<T>): Promise<T> {
     const run = chain.then(async () => {
-      const board = await read();
+      const { board, stored, legacy } = await load();
+      const index = JSON.stringify(indexOf(board));
       const result = await fn(board);
-      await kv.set("board", board);
+      const changed = board.tickets.map((t) => ({ t, json: JSON.stringify(t) })).filter((x) => stored.get(x.t.id) !== x.json);
+      for (const { t, json } of changed) {
+        const size = Buffer.byteLength(json);
+        if (size > TICKET_MAX_BYTES) throw new Error(`Refused: ticket ${t.id} would be ${Math.ceil(size / 1024)} KB, over the ${TICKET_MAX_BYTES / 1024} KB limit. Trim its evidence or log.`);
+      }
+      // Ticket keys first, "board" last: until "board" changes, a crash leaves the old board readable.
+      for (const { t } of changed) await kv.set(ticketKey(t.id), t);
+      if (legacy || JSON.stringify(indexOf(board)) !== index) await kv.set("board", indexOf(board));
       onChange(board);
       return result;
     });
     chain = run.catch(() => {});
     return run;
   }
+  /** Reads outside the write chain. The first read of an old one-key board queues a no-op write that migrates it. */
+  const read = async () => {
+    const { board, legacy } = await load();
+    if (legacy) void write(() => {}).catch(() => {});
+    return board;
+  };
   function ticket<T>(id: string, fn: (t: Ticket) => T | Promise<T>): Promise<T> {
     return write((b) => {
       const t = b.tickets.find((x) => x.id === id.toUpperCase());

@@ -4,7 +4,7 @@ import { mkdtemp, mkdir, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { artifactIndex, stampAt } from "./stamp.ts";
-import { addOutput, addPlanTickets, HUMAN_ONLY, MASKED, applyStall, archiveDue, proposePlan, startState, claim, decide, DROP, insideRoot, makeSummary, markOutput, nextDispatches, raiseNeeds, workerNeeds, reject, serialStore, setArchived, settle, stallAction, stallDue, heartbeat, NUDGE_GRACE_MS, submit, waitsOn, type Board, type Ticket } from "./factory.ts";
+import { addBatch, addOutput, addPlanTickets, ticketKey, TICKET_MAX_BYTES, HUMAN_ONLY, MASKED, applyStall, archiveDue, proposePlan, startState, claim, decide, DROP, insideRoot, makeSummary, markOutput, nextDispatches, raiseNeeds, workerNeeds, reject, serialStore, setArchived, settle, stallAction, stallDue, heartbeat, NUDGE_GRACE_MS, submit, waitsOn, type Board, type Ticket } from "./factory.ts";
 
 const ticket = (): Ticket => ({
   id: "F-1", title: "t", body: "", jira: null, repo: "/r", projectId: "p", state: "Ready", claim: null,
@@ -179,6 +179,88 @@ test("claims are compare-and-set, even when two land at once", async () => {
   assert.deepEqual(results.map((r) => r.status).sort(), ["fulfilled", "rejected", "rejected"]);
   const board = await store.read();
   assert.equal(board.tickets[0].log.length, 1);
+});
+
+/** An in-memory kv that records every key it sets. `failOn` makes set throw for that key. */
+function memKv(seed: Record<string, unknown> = {}) {
+  const data = new Map<string, unknown>(Object.entries(seed).map(([k, v]) => [k, structuredClone(v)]));
+  const sets: string[] = [];
+  let failOn: string | null = null;
+  const kv = {
+    get: async <T,>(k: string) => structuredClone(data.get(k)) as T | undefined,
+    set: async (k: string, v: unknown) => { if (k === failOn) throw new Error(`kv set ${k} failed`); sets.push(k); data.set(k, structuredClone(v)); },
+  };
+  return { kv, data, sets, failOn: (k: string | null) => void (failOn = k) };
+}
+
+/** The old one-key board, trimmed: Archived, Done and Ready tickets, some from before outputs, summary and Drop. */
+const legacyBoard = () => {
+  const old = { ...ticket(), id: "F-2", state: "Done", evidence: [{ id: "e1", threadId: "w", station: "build", command: "npm test", exitCode: 0, sha: "abc", logPath: "/l", logHash: "h", tail: "ok", at: 1, check: true }], log: [{ at: 1, text: "added" }] } as Partial<Ticket>;
+  delete old.outputs;
+  delete old.summary;
+  return {
+    nextId: 9,
+    tickets: [
+      { ...ticket(), id: "F-7", state: "Archived" },
+      old,
+      { ...ticket(), id: "F-3", needs: { kind: "stuck", ask: "a", options: [{ label: "x", to: "Ready" }], next: "n", from: "Ready", at: 0 } },
+    ],
+  };
+};
+
+test("store: an old one-key board migrates to ticket keys, keeps every ticket and nextId, and writes board last", async () => {
+  const m = memKv({ board: legacyBoard() });
+  m.failOn("board"); // the process dies before the last step
+  const store = serialStore(m.kv, () => {});
+  const first = await store.read();
+  assert.deepEqual(first.tickets.map((t) => t.id), ["F-7", "F-2", "F-3"]);
+  await assert.rejects(store.write(() => {}), /kv set board failed/); // runs after the migration the read queued
+  assert.deepEqual(m.sets.slice(0, 3), ["ticket:F-7", "ticket:F-2", "ticket:F-3"]);
+  assert.ok(!m.sets.includes("board"));
+  assert.equal((await store.read()).tickets.length, 3); // old array still there
+  m.failOn(null);
+  await store.read(); // queues the migration
+  await store.write(() => {}); // runs after it
+  assert.deepEqual(m.data.get("board"), { nextId: 9, ids: ["F-7", "F-2", "F-3"] });
+  const b = await store.read();
+  assert.equal(b.nextId, 9);
+  assert.deepEqual(b.tickets.map((t) => t.id), ["F-7", "F-2", "F-3"]);
+  assert.deepEqual(b.tickets[1].outputs, []); // old-field defaults still apply
+  assert.equal(b.tickets[1].summary, null);
+  assert.equal(b.tickets[1].evidence[0].tail, "ok");
+  assert.deepEqual(b.tickets[2].needs?.options.at(-1), DROP);
+});
+
+test("store: a write that changes one ticket sets only that ticket key", async () => {
+  const m = memKv({ board: legacyBoard() });
+  const store = serialStore(m.kv, () => {});
+  await store.write(() => {});
+  m.sets.length = 0;
+  await store.ticket("F-2", (t) => void (t.title = "changed"));
+  assert.deepEqual(m.sets, [ticketKey("F-2")]);
+  m.sets.length = 0;
+  await store.write(() => {});
+  assert.deepEqual(m.sets, []);
+});
+
+test("store: add, then read gives the same order", async () => {
+  const m = memKv();
+  const store = serialStore(m.kv, () => {});
+  await store.write((b) => addBatch(b, [{ key: "c", title: "c", repo: "/r" }, { key: "a", title: "a", repo: "/r" }], "p", 1));
+  await store.write((b) => addBatch(b, [{ key: "b", title: "b", repo: "/r" }], "p", 2));
+  const b = await store.read();
+  assert.deepEqual(b.tickets.map((t) => [t.id, t.title]), [["F-1", "c"], ["F-2", "a"], ["F-3", "b"]]);
+  assert.deepEqual(m.data.get("board"), { nextId: 4, ids: ["F-1", "F-2", "F-3"] });
+});
+
+test("store: a ticket over 200 KB is refused by name and nothing is written", async () => {
+  const m = memKv({ board: legacyBoard() });
+  const store = serialStore(m.kv, () => {});
+  await store.write(() => {});
+  m.sets.length = 0;
+  await assert.rejects(store.ticket("F-3", (t) => void (t.body = "x".repeat(TICKET_MAX_BYTES))), /ticket F-3 .* over the 200 KB limit/);
+  assert.deepEqual(m.sets, []);
+  assert.equal((await store.read()).tickets[2].body, "");
 });
 
 const idle = { status: "idle", toolRunning: false, newestEventAt: 0, prompt: null };

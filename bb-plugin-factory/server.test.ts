@@ -9,6 +9,12 @@ import { join } from "node:path";
 import plugin, { isDirty } from "./server.ts";
 import type { Board, Ticket } from "./lib/factory.ts";
 
+/** The stored board: "board" holds the order, each ticket its own key. A test may set an old one-key board; the next load migrates it. */
+async function readBoard(kv: { get<T>(k: string): Promise<T | undefined> }): Promise<Board> {
+  const b = (await kv.get<Board | { nextId: number; ids: string[] }>("board"))!;
+  return "tickets" in b ? b : { nextId: b.nextId, tickets: await Promise.all(b.ids.map(async (id) => (await kv.get<Ticket>(`ticket:${id}`))!)) };
+}
+
 const NEEDS = ["--kind", "decide", "--question", "A or B?", "--why", "Both work.", "--where", "Build passes; the API choice is blocked.", "--headline", "Waiting on user: A or B"];
 
 async function host() {
@@ -29,7 +35,7 @@ async function host() {
   const run = harness.behavior.runCli;
   const needs = await run(["needs", "F-1", ...NEEDS, "--option", "A | The builder goes on with A. | Build"], { threadId: "w" });
   assert.equal(needs.exitCode, 0, needs.stderr);
-  return { harness, run, bb, kv: bb.storage.kv, board: async () => (await bb.storage.kv.get<Board>("board"))!.tickets[0] };
+  return { harness, run, bb, kv: bb.storage.kv, board: async () => (await readBoard(bb.storage.kv)).tickets[0] };
 }
 
 test("CLI decide and mark are refused with no thread id and from the Foreman", async () => {
@@ -85,7 +91,7 @@ test("evidence: only the repo's fixed check, in the repo root, unmasked; the hos
   assert.match(await ev("npm test"), /repo root/);
   rows = [call("npm test", 0), call("npm test", 3)];
   assert.equal(await ev("npm test"), "");
-  const e = (await bb.storage.kv.get<Board>("board"))!.tickets[0].evidence[0];
+  const e = (await readBoard(bb.storage.kv)).tickets[0].evidence[0];
   assert.deepEqual([e.exitCode, e.tail, e.check], [0, "ok\n", true]);
 });
 
@@ -138,7 +144,7 @@ test("edit: refused while claimed, by the CLI and the board", async () => {
 
 test("edit: validates repo and changes an unclaimed Ready ticket", async () => {
   const { harness, run, board, kv } = await host();
-  const b = (await kv.get<Board>("board"))!;
+  const b = (await readBoard(kv));
   // Parked, so the auto-dispatch pump leaves it alone during the test.
   Object.assign(b.tickets[0], { state: "Ready", claim: null, needs: null, parked: true });
   await kv.set("board", b);
@@ -161,7 +167,7 @@ test("edit: validates repo and changes an unclaimed Ready ticket", async () => {
 
 test("needs: refused without question, why or where, and for actions outside the allow-list", async () => {
   const { run, kv } = await host();
-  const b = (await kv.get<Board>("board"))!;
+  const b = (await readBoard(kv));
   Object.assign(b.tickets[0], { state: "Build", needs: null });
   await kv.set("board", b);
   const opt = ["--option", "A | The builder goes on. | Build"];
@@ -257,7 +263,7 @@ test("output viewer: files stay inside the repo or docs folder; commits need a h
 
 test("deps: add --depends, edit refuses a cycle, dispatch refuses a blocked ticket, graph prints a tree", async () => {
   const { run, kv } = await host();
-  const b = (await kv.get<Board>("board"))!;
+  const b = (await readBoard(kv));
   Object.assign(b.tickets[0], { state: "Ready", claim: null, needs: null, parked: true });
   await kv.set("board", b);
   assert.match((await run(["add", "x", "--repo", "/tmp", "--depends", "F-9"], { projectId: "p" })).stderr ?? "", /no ticket F-9/);
@@ -270,11 +276,11 @@ test("deps: add --depends, edit refuses a cycle, dispatch refuses a blocked tick
   assert.match((await run(["graph", id], {})).stdout ?? "", new RegExp(`\\[ \\] ${id} Ready\\n  \\[ \\] F-1 Ready`));
   const bad = await run(["batch", "--item", '{"key":"a","title":"A","repo":"/tmp"}', "--item", '{"key":"b","title":"B","repo":"/tmp","dependsOn":["b"]}'], { projectId: "p" });
   assert.match(bad.stderr ?? "", /itself/);
-  const before = (await kv.get<Board>("board"))!.tickets.length;
+  const before = (await readBoard(kv)).tickets.length;
   const good = await run(["batch", "--item", '{"key":"a","title":"A","repo":"/tmp","dependsOn":["F-1"]}', "--item", '{"key":"b","title":"B","repo":"/tmp","dependsOn":["a"]}', "--json"], { projectId: "p" });
   assert.equal(good.exitCode, 0, good.stderr);
   const ids = JSON.parse(good.stdout!);
-  assert.deepEqual((await kv.get<Board>("board"))!.tickets.slice(before).map((t) => [t.id, t.dependsOn]), [[ids.a, ["F-1"]], [ids.b, [ids.a]]]);
+  assert.deepEqual((await readBoard(kv)).tickets.slice(before).map((t) => [t.id, t.dependsOn]), [[ids.a, ["F-1"]], [ids.b, [ids.a]]]);
 });
 
 test("build submit: the plugin's own repo builds first (fail -> rework); other repos skip the build", async () => {
@@ -298,7 +304,7 @@ test("build submit: the plugin's own repo builds first (fail -> rework); other r
   await plugin(bb);
   const run = harness.behavior.runCli;
   const sub = (id: string) => run(["submit", id, "--note", "n", "--headline", "Done: x"], { threadId: "w" });
-  const tk = async (id: string) => (await bb.storage.kv.get<Board>("board"))!.tickets.find((t) => t.id === id)!;
+  const tk = async (id: string) => (await readBoard(bb.storage.kv)).tickets.find((t) => t.id === id)!;
   const built = async () => (await import("node:fs/promises")).readFile(calls, "utf8").catch(() => "");
 
   assert.equal((await sub("F-3")).exitCode, 0);
@@ -326,7 +332,7 @@ test("add --kind plan starts in Plan, with no Jira key", async () => {
   const a = await run(["add", "plan it", "--repo", "/tmp", "--kind", "plan", "--json"], { projectId: "p" });
   assert.equal(a.exitCode, 0, a.stderr);
   const id = JSON.parse(a.stdout!).id as string;
-  const t = (await kv.get<Board>("board"))!.tickets.find((x) => x.id === id)!;
+  const t = (await readBoard(kv)).tickets.find((x) => x.id === id)!;
   assert.deepEqual([t.state, t.jira], ["Plan", null]);
 });
 
@@ -364,7 +370,7 @@ test("own-repo build pass: reload is queued, and no verifier spawns before it", 
     await new Promise((x) => setTimeout(x, 700)); // reloadSoon waits 500 ms
     assert.equal(harness.inspection.sdk.callsTo("plugins.reload").length, 1);
     assert.equal(harness.inspection.sdk.callsTo("threads.spawn").length, 0);
-    const g = (await bb.storage.kv.get<Board>("board"))!.tickets[0];
+    const g = (await readBoard(bb.storage.kv)).tickets[0];
     assert.deepEqual([g.state, g.claim], ["Verify", null]);
     assert.ok(g.log.some((l) => l.text === "reload queued for verify"));
   } finally {
@@ -401,7 +407,7 @@ test("stall service: an idle worker past the nudge grace is parked and its threa
   for (let i = 0; i < 100 && harness.inspection.sdk.callsTo("threads.archive").length === 0; i++) await new Promise((r) => setTimeout(r, 10));
   controller.abort();
   await done;
-  const after = (await bb.storage.kv.get<Board>("board"))!.tickets[0];
+  const after = (await readBoard(bb.storage.kv)).tickets[0];
   assert.equal(after.state, "Ready");
   assert.equal(after.parked, true);
   assert.deepEqual(harness.inspection.sdk.callsTo("threads.archive"), [[{ threadId: "w" }]]);

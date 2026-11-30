@@ -7,7 +7,9 @@ own kv, skills and memory tags.
 ## Parts
 
 - `lib/factory.ts`: the rules (claims, gates, Needs human, stall ladder,
-  path check). No bb imports.
+  path check). No bb imports. Also `serialStore`: kv key `board` holds
+  `{ nextId, ids }`; each ticket is its own key `ticket:<id>`, because bb
+  caps one kv value at 256 KB. A write refuses a ticket over 200 KB.
 - `lib/factory.test.ts`: tests for the rules. Run `npm test`.
 - `server.ts`: kv store, `bb factory` CLI, RPC for the page, the heartbeat
   listener and the stall-ladder service.
