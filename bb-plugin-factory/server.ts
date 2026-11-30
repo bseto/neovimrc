@@ -8,7 +8,7 @@ import { basename, dirname, isAbsolute, join } from "node:path";
 import { defineRpcContract, type BbPluginApi, type ExperimentalPluginRpcHandlerContext } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import {
-  ACTIONS, chatTargets, activeCount, addBatch, DEFAULT_CHECK, isCode, MASKED, addOutput, addPlanTickets, docsProject, applyStall, archiveDue, NUDGE_GRACE_MS, type Probe, stallAction, stallDue, claim, decide, held, heartbeat, insideRoot, isFinal, makeSummary, markOutput, MOVE_TO, moveTicket, prioritize, startNow, DEFAULT_POOL, NEEDS_LIMIT, nextDispatches, nextPull, plannersDue, planOf, plannerBrief, PLAN_NOTE_LINES, isPlanner, settlePlans, OUTPUT_KINDS, proposePlan, askPlanner, answerWorker, setDrafts, editDraft, markReady, raiseNeeds, workerNeeds, REASONS, reject, setArchived,
+  ACTIONS, chatTargets, activeCount, addBatch, DEFAULT_CHECK, isCode, MASKED, addOutput, addPlanTickets, docsProject, applyStall, archiveDue, NUDGE_GRACE_MS, type Probe, stallAction, stallDue, claim, decide, held, heartbeat, insideRoot, isFinal, refreshDue, makeSummary, markOutput, MOVE_TO, moveTicket, prioritize, startNow, DEFAULT_POOL, NEEDS_LIMIT, nextDispatches, nextPull, plannersDue, planOf, plannerBrief, PLAN_NOTE_LINES, isPlanner, settlePlans, OUTPUT_KINDS, proposePlan, askPlanner, answerWorker, setDrafts, editDraft, markReady, raiseNeeds, workerNeeds, REASONS, reject, setArchived,
   KINDS, serialStore, settle, STATES, startState, stationFor, submit, waitsOn,
   type Action, type BatchItem, type Board, type Evidence, type Kind, type Option, type Output, type Reason, type State, type Ticket,
   recordChange, checkDesign, humanChat, proposeEdit, applyProposal, dismissProposal, bodyWithChecks, setCriterion, MAX_REASON,
@@ -255,7 +255,8 @@ design (on draft, propose, batch and propose-edit items): an https link to the t
 The ticket shows it as "Design:"; with none it shows the project's design doc URL.
 
 Ready tickets start by themselves (at most the pool size of active workers; set it with "bb factory pool <n>"; no new starts at ${NEEDS_LIMIT} Needs human cards).
-Verify starts after Build. Non-final outputs wait in Shipping (research tickets skip it); Done comes when all are final.`;
+Verify starts after Build. Non-final outputs wait in Shipping (research tickets skip it); Done comes when all are final.
+A ticket whose only non-final outputs are commits goes from Verify to Done; its card shows each commit as local or pushed.`;
 
 // Factory docs under bb-plugin-factory/<project>/docs are untracked by design; they do not make the tree dirty.
 export const isDirty = (cwd: string) =>
@@ -764,10 +765,10 @@ export default async function plugin(bb: BbPluginApi) {
   let shipperPolledAt: number | null = null;
   async function refreshOutputs(only?: string) {
     for (const t of (await store.read()).tickets) {
-      if (t.state === "Done" || t.state === "Archived" || t.state === "Dropped" || (only !== undefined && t.id !== only)) continue;
+      if (only !== undefined && t.id !== only) continue;
       for (const [i, o] of t.outputs.entries()) {
         const key = `${t.id}#${i}`;
-        if (o.final || (o.kind !== "pr" && o.kind !== "commit")) continue;
+        if (!refreshDue(t, o)) continue;
         if (only === undefined && Date.now() - (checkedAt.get(key) ?? 0) < PR_TTL) continue;
         checkedAt.set(key, Date.now());
         const s = await (o.kind === "pr" ? ghPr(o.link) : commitStatus(t.repo, o.link)).catch((e) => (bb.log.warn(`output ${key}: ${e}`), null));

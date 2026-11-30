@@ -128,7 +128,8 @@ You did not build this. Do not trust the handoff note. Check it.
    builder recorded none, record them, or `none --reason` when no change is
    needed. Submit needs at least one output.
 7. If all is good: `bb factory submit <id> --note "<what you checked>" --headline "Done: <result>" --bullet ...`.
-   Final outputs go to Done; others wait in Shipping until merged or applied.
+   Final outputs and commits (local or pushed) go to Done; others (PR, Jira, report)
+   wait in Shipping until merged or applied. Pushing a commit stays the user's job.
 8. If not: `bb factory reject <id> --note "<what fails and how to reproduce>"`.
    The builder gets the ticket back as rework.
 

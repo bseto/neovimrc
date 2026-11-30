@@ -4,7 +4,7 @@ import { mkdtemp, mkdir, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { artifactIndex, criteriaVersion, stampAt, toDo } from "./stamp.ts";
-import { activeCount, addBatch, chatTargets, humanChat, addOutput, addPlanTickets, ticketKey, TICKET_MAX_BYTES, MASKED, applyStall, archiveDue, proposePlan, askPlanner, answerWorker, setDrafts, editDraft, markReady, missingHeadings, startNow, planParts, bodyWithChecks, startState, claim, decide, DROP, insideRoot, makeSummary, markOutput, moveTicket, nextDispatches, nextPull, plannersDue, planOf, plannerBrief, settlePlans, prioritize, raiseNeeds, workerNeeds, reject, setCriterion, serialStore, setArchived, settle, stallAction, stallDue, heartbeat, NUDGE_GRACE_MS, submit, waitsOn, recordChange, proposeEdit, applyProposal, dismissProposal, type Board, type Ticket } from "./factory.ts";
+import { activeCount, addBatch, chatTargets, humanChat, addOutput, addPlanTickets, ticketKey, TICKET_MAX_BYTES, MASKED, applyStall, archiveDue, proposePlan, askPlanner, answerWorker, setDrafts, editDraft, markReady, missingHeadings, startNow, planParts, bodyWithChecks, startState, claim, decide, DROP, insideRoot, makeSummary, isFinal, markOutput, moveTicket, refreshDue, nextDispatches, nextPull, plannersDue, planOf, plannerBrief, settlePlans, prioritize, raiseNeeds, workerNeeds, reject, setCriterion, serialStore, setArchived, settle, stallAction, stallDue, heartbeat, NUDGE_GRACE_MS, submit, waitsOn, recordChange, proposeEdit, applyProposal, dismissProposal, type Board, type Ticket } from "./factory.ts";
 
 const ticket = (): Ticket => ({
   id: "F-1", title: "t", body: "", jira: null, repo: "/r", projectId: "p", state: "Ready", claim: null,
@@ -44,7 +44,32 @@ test("Done needs a passing run from a thread that is not the builder", () => {
   t.evidence.at(-1)!.sha = "abc123+dirty";
   assert.throws(() => submit(t, "v", "", 7), /dirty tree/);
   t.evidence.at(-1)!.sha = "abc123";
-  assert.equal(submit(t, "v", "", 7), "Shipping"); // the commit is non-final until the plugin sees it land
+  assert.equal(submit(t, "v", "", 7), "Done"); // a local commit skips Shipping; pushing stays Byron's job
+});
+
+test("Verify: commit-only goes to Done; a commit with an open PR, or a non-final jira or report, goes to Shipping", () => {
+  const both = verifying();
+  addOutput(both, "v", "commit", "abc123", "", 6);
+  addOutput(both, "v", "pr", "https://github.com/StackAdapt/valhalla/pull/3", "", 6);
+  assert.equal(submit(both, "v", "", 7), "Shipping");
+  const jira = verifying();
+  addOutput(jira, "v", "commit", "abc123", "", 6);
+  addOutput(jira, "v", "jira", "DB-1", "", 6);
+  assert.equal(submit(jira, "v", "", 7), "Shipping");
+  const report = verifying();
+  addOutput(report, "v", "commit", "abc123", "", 6);
+  addOutput(report, "v", "report", "bb-plugin-factory/r/docs/F-1-x.md", "", 6).final = false;
+  assert.equal(submit(report, "v", "", 7), "Shipping");
+});
+
+test("refreshDue: a Done ticket's local commit is re-read until pushed; PRs on Done tickets are not", () => {
+  const commit = { kind: "commit" as const, final: false };
+  assert.equal(refreshDue({ state: "Done" }, commit), true);
+  assert.equal(refreshDue({ state: "Done" }, { ...commit, final: isFinal({ kind: "commit", status: "pushed", link: "abc" }) }), false);
+  assert.equal(refreshDue({ state: "Archived" }, commit), false);
+  assert.equal(refreshDue({ state: "Done" }, { kind: "pr", final: false }), false);
+  assert.equal(refreshDue({ state: "Shipping" }, { kind: "pr", final: false }), true);
+  assert.equal(refreshDue({ state: "Done" }, { kind: "jira", final: false }), false);
 });
 
 test("gate: the newest run counts; a code ticket needs the repo check; research does not", () => {
@@ -906,5 +931,5 @@ test("criterion verdicts: submit needs all pass; reject needs none; a new Verify
   addOutput(t, "v2", "commit", "abc", "", 13);
   setCriterion(t, "v2", 1, "pass", "ok", 14);
   setCriterion(t, "v2", 2, "pass", "fixed", 14);
-  assert.equal(submit(t, "v2", "", 15), "Shipping");
+  assert.equal(submit(t, "v2", "", 15), "Done"); // commit-only skips Shipping (F-81)
 });

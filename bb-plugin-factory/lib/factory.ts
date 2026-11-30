@@ -216,7 +216,7 @@ export function submit(t: Ticket, threadId: string | undefined, handoff: string,
     const open = (t.acceptance ?? []).map((_, i) => i).filter((i) => !t.verify?.criteria?.[i]?.pass);
     if (open.length) throw new Error(`${t.id}: every criterion needs a pass verdict first; open or failed: ${open.map((i) => i + 1).join(", ")}. Run "bb factory criterion ${t.id} <n> pass|fail --reason \"<one line>\"", or reject.`);
     if (isCode(t) && latest(t, c)?.sha?.endsWith("+dirty")) throw new Error(`${t.id}: the check ran on a dirty tree. Commit the work, then run the check again on the clean commit.`);
-    t.state = t.kind === "research" || t.outputs.every((o) => o.final) ? "Done" : "Shipping"; // research skips Shipping
+    t.state = t.kind === "research" || t.outputs.every((o) => o.final || o.kind === "commit") ? "Done" : "Shipping"; // research and commit-only tickets skip Shipping; pushing stays Byron's job
     if (t.verify) t.verify.verdict = "passed";
   }
   if (handoff.trim() !== "") t.handoff = handoff.trim();
@@ -433,6 +433,10 @@ export function isFinal(o: Pick<Output, "kind" | "status" | "link">): boolean {
   if (o.kind === "commit") return o.status === "pushed" || o.status === "no remote";
   return o.kind !== "jira";
 }
+
+/** The plugin re-reads a non-final pr or commit while the ticket is live; on a Done ticket only a commit (local -> pushed). */
+export const refreshDue = (t: Pick<Ticket, "state">, o: Pick<Output, "kind" | "final">) =>
+  !o.final && (o.kind === "commit" ? t.state !== "Archived" && t.state !== "Dropped" : o.kind === "pr" && !["Done", "Archived", "Dropped"].includes(t.state));
 
 /** The claim holder records an output. pr and commit start non-final; the plugin reads their real status. */
 export function addOutput(t: Ticket, threadId: string | undefined, kind: string, link: string, reason: string, now: number): Output {

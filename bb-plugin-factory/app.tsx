@@ -342,7 +342,7 @@ function TicketCard({ t, s, now, act, openTicket }: { t: Ticket; s: FactoryState
           <span className="px-1.5 py-0.5">{repoTagOf(t)}</span>
           {t.projectTag ? <span className="border-l border-input bg-muted px-1.5 py-0.5">{t.projectTag}</span> : null}
         </span>
-        {t.state === "Done" && commitOf(t) ? <span className="fx-mono bg-secondary px-1.5 py-0.5" style={{ color: "var(--cos-ac)" }} title="Commit">{commitOf(t)}</span> : null}
+        {t.state === "Done" ? t.outputs.filter((o) => o.kind === "commit").map((o, i) => <span key={i} className="fx-mono bg-secondary px-1.5 py-0.5" style={{ color: o.status === "local" ? "var(--fx-ship)" : "var(--cos-ac)" }} title={`Commit ${o.status}`}>{o.link.slice(0, 7)} · {o.status}</span>) : null}
         {Object.keys(t.models ?? {}).map((st) => <span key={st} className="border border-dashed px-1.5 py-0.5" style={{ color: "var(--cos-ac)", borderColor: "var(--cos-ac)" }}>Override: {STAGE_LABEL[st as Stage] ?? st}</span>)}
         {stage ? <span className="text-muted-foreground" title="Resolved: ticket > project > repo > column">{chip(resolve(s.models, t, stage))}</span> : null}
         {t.id === s.nextPull.id ? <span className="border px-1.5 py-0.5" style={{ color: "var(--cos-ac)", borderColor: "var(--cos-ac)" }} title="The next ticket a free slot pulls">Next</span> : null}
