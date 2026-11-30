@@ -113,6 +113,21 @@ test("archive and unarchive are human-only (board RPC, not the CLI); show still 
   assert.equal((await board()).state, "Done");
 });
 
+test("a Dropped ticket archives and returns to Dropped; still human-only", async () => {
+  const { harness, run, bb, board } = await host();
+  const t = await board();
+  t.state = "Dropped";
+  t.claim = null;
+  await bb.storage.kv.set("board", { nextId: 2, tickets: [t] } satisfies Board);
+  for (const ctx of [{}, { threadId: "fore" }]) assert.match((await run(["archive", "F-1"], ctx)).stderr ?? "", /Factory board/);
+  await assert.rejects(harness.behavior.callRpc("archive", { id: "F-1", archived: true }, { experimental_caller: { kind: "plugin", pluginId: "x" } }), /board/);
+  assert.equal((await board()).state, "Dropped");
+  await harness.behavior.callRpc("archive", { id: "F-1", archived: true });
+  assert.equal((await board()).state, "Archived");
+  await harness.behavior.callRpc("archive", { id: "F-1", archived: false });
+  assert.equal((await board()).state, "Dropped");
+});
+
 test("edit: refused while claimed, by the CLI and the board", async () => {
   const { harness, run, board } = await host(); // F-1 is claimed by worker "w"
   assert.match((await run(["edit", "F-1", "--title", "x"], { threadId: "fore" })).stderr ?? "", /held by/);

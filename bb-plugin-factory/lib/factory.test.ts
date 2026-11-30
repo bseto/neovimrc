@@ -325,10 +325,10 @@ test("stampAt: Done shows the time of the -> Done log entry; others show the las
 
 test("archive and unarchive: only Done <-> Archived; the card link skips none outputs", () => {
   const t = ticket();
-  assert.throws(() => setArchived(t, true, 1), /only a Done ticket/);
+  assert.throws(() => setArchived(t, true, 1), /only a Done or Dropped ticket/);
   t.state = "Done";
   assert.equal(setArchived(t, true, 2), "Archived");
-  assert.throws(() => setArchived(t, true, 3), /only a Done ticket/);
+  assert.throws(() => setArchived(t, true, 3), /only a Done or Dropped ticket/);
   assert.equal(setArchived(t, false, 4), "Done");
   assert.throws(() => setArchived(t, false, 5), /only a Archived ticket/);
   assert.equal(artifactHref({ repo: "/r", outputs: [{ kind: "none", link: "" }] }), null);

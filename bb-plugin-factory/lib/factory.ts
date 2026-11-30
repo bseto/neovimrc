@@ -1,8 +1,9 @@
 // Pure ticket rules: claims, gates, Needs human and the stall ladder. No bb imports, so node --test runs it.
 import { realpath } from "node:fs/promises";
 import { basename, sep } from "node:path";
+import { archivedFrom } from "./stamp.ts";
 
-// Dropped is terminal: never dispatched, not a board column. Archived is a Done ticket hidden from the board; it can return to Done.
+// Dropped is terminal: never dispatched, not a board column. Archived is a Done or Dropped ticket hidden from the board; it can return to the state it came from.
 export const STATES = ["Plan", "Ready", "Build", "Verify", "Needs human", "Shipping", "Done", "Archived", "Dropped"] as const;
 export type State = (typeof STATES)[number];
 export const KINDS = ["code", "research", "review", "plan", "doc"] as const;
@@ -293,13 +294,14 @@ export function addOutput(t: Ticket, threadId: string | undefined, kind: string,
   return o;
 }
 
-/** A human hides a Done ticket (Archived) or brings it back (Done). */
+/** A human hides a Done or Dropped ticket (Archived) or brings it back to the state it came from. */
 export function setArchived(t: Ticket, archived: boolean, now: number): State {
-  const from: State = archived ? "Done" : "Archived";
-  if (t.state !== from) throw new Error(`${t.id} is ${t.state}; only a ${from} ticket can be ${archived ? "archived" : "unarchived"}.`);
-  t.state = archived ? "Archived" : "Done";
-  note(t, now, archived ? "archived" : "unarchived -> Done");
-  return t.state;
+  const ok = archived ? t.state === "Done" || t.state === "Dropped" : t.state === "Archived";
+  if (!ok) throw new Error(`${t.id} is ${t.state}; only a ${archived ? "Done or Dropped" : "Archived"} ticket can be ${archived ? "archived" : "unarchived"}.`);
+  const to: State = archived ? "Archived" : archivedFrom(t);
+  note(t, now, archived ? `archived from ${t.state}` : `unarchived -> ${to}`);
+  t.state = to;
+  return to;
 }
 
 /** Shipping moves to Done by itself when every output is final. */

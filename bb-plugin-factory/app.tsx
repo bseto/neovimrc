@@ -7,7 +7,7 @@ import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { Input } from "@/components/ui/input";
 import { cn } from "@/lib/utils";
-import { artifactHref, stampAt } from "./lib/stamp";
+import { archivedFrom, artifactHref, stampAt } from "./lib/stamp";
 import { chip, EFFORTS, MODELS, modelLabel, projectKey, repoTagOf, resolve, STAGE_LABEL, STAGES } from "./lib/models";
 import type { Stage } from "./lib/models";
 import { useIsCompactViewport } from "@/components/ui/hooks/use-compact-viewport";
@@ -304,9 +304,11 @@ function TicketCard({ t, s, now, act, openModels }: { t: Ticket; s: FactoryState
           ) : null}
           {editing && canEdit ? <EditForm t={t} act={act} done={() => setEditing(false)} /> : null}
           <div className="flex flex-wrap gap-1.5">
-            <Button size="sm" variant="ghost" className="h-auto px-1 py-0.5 text-[11px]" onClick={() => openModels({ kind: "ticket", id: t.id })}>
-              <Icon name="SlidersHorizontal" className="size-3" /> Model
-            </Button>
+            {t.state !== "Done" && t.state !== "Archived" && t.state !== "Dropped" ? (
+              <Button size="sm" variant="ghost" className="h-auto px-1 py-0.5 text-[11px]" onClick={() => openModels({ kind: "ticket", id: t.id })}>
+                <Icon name="SlidersHorizontal" className="size-3" /> Model
+              </Button>
+            ) : null}
             {canEdit && !editing ? (
               <Button size="sm" variant="ghost" className="h-auto px-1 py-0.5 text-[11px]" onClick={() => setEditing(true)}>
                 <Icon name="Pencil" className="size-3" /> Edit
@@ -317,10 +319,10 @@ function TicketCard({ t, s, now, act, openModels }: { t: Ticket; s: FactoryState
                 <Icon name="UserRound" className="size-3" /> Open worker
               </Button>
             ) : null}
-            {t.state === "Done" || t.state === "Archived" ? (
-              <Button size="sm" variant="secondary" className="w-full" onClick={() => act.archive(t.id, t.state === "Done")}>
+            {t.state === "Done" || t.state === "Dropped" || t.state === "Archived" ? (
+              <Button size="sm" variant="secondary" className="w-full" onClick={() => act.archive(t.id, t.state !== "Archived")}>
                 <Icon name="Archive" className="size-3.5" />
-                {t.state === "Done" ? "Archive" : "Move back to Done"}
+                {t.state !== "Archived" ? "Archive" : `Move back to ${archivedFrom(t)}`}
               </Button>
             ) : null}
             {canDispatch ? (

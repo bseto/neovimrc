@@ -12,3 +12,8 @@ export function artifactHref(t: { repo: string; outputs: { kind: string; link: s
   if (/^https?:\/\//.test(o.link)) return o.link;
   return o.kind === "commit" ? null : `file://${o.link.startsWith("/") ? o.link : `${t.repo}/${o.link}`}`; // shortcut: a commit SHA has no URL without a remote; the chip still shows it
 }
+
+/** The state an Archived ticket returns to: Dropped if it was archived from Dropped, else Done. */
+export function archivedFrom(t: { log: { text: string }[] }): "Done" | "Dropped" {
+  return [...t.log].reverse().find((e) => e.text.startsWith("archived"))?.text === "archived from Dropped" ? "Dropped" : "Done";
+}
