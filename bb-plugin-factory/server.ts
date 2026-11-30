@@ -235,8 +235,14 @@ export default async function plugin(bb: BbPluginApi) {
       // shortcut: `run` executes on the bb server, so workers must share its disk; picks the first connected host. Store a hostId per ticket for multi-machine setups.
       const host = (await bb.sdk.hosts.list()).find((h) => h.status === "connected");
       if (host === undefined) throw new Error("No connected host for the worker.");
+      // A worker in a repo folder must belong to the project that owns that folder (a personal project cannot use a path workspace).
+      const owner = (await bb.sdk.projects.list({ includePersonal: true }))
+        .flatMap((p) => p.sources.map((s) => ({ id: p.id, path: s.path })))
+        .filter((s) => t.repo === s.path || t.repo.startsWith(s.path.endsWith("/") ? s.path : `${s.path}/`))
+        .sort((a, b) => b.path.length - a.path.length)[0];
+      if (owner === undefined) throw new Error(`No bb project contains ${t.repo}. Add it with \`bb project add\`.`);
       const thread = await bb.sdk.threads.spawn({
-        projectId: t.projectId,
+        projectId: owner.id,
         environment: { type: "host", hostId: host.id, workspace: { type: "unmanaged", path: t.repo } },
         title: `${t.id} ${station}: ${t.title}`,
         prompt: brief(t, station),
@@ -253,6 +259,7 @@ export default async function plugin(bb: BbPluginApi) {
         if (x.claim?.threadId !== pending) return;
         x.claim = null;
         if (station === "build") x.state = "Ready";
+        x.log.push({ at: Date.now(), text: `start failed: ${e instanceof Error ? e.message : String(e)}` });
       });
       throw e;
     }
