@@ -81,19 +81,38 @@ You did not build this. Do not trust the handoff note. Check it.
 ## When you need the human
 
 If the ticket is unclear, or you need an action outside your station, stop
-and raise a card. Give 1 or 2 options. Each option goes to a state:
-the current state (you continue), `Ready` or `Verify`.
-An answer that sends the ticket to `Ready` parks it: no worker starts until
-the human presses Start on the board.
+and raise a card. Most cards are plain questions. Every card has four parts.
+The plugin refuses a card with a missing part.
+
+- `--question`: one real question that ends with "?".
+- `--why`: 1 or 2 plain sentences.
+- `--where`: what is done and what is blocked.
+- `--option "<label> | <what happens next> | <state>[ | <action>]"`: 1 or 2 options.
+  The state is the current state (you continue), `Ready` or `Verify`.
+  Write the effect in plain words ("Continue to checking", not "-> Verify").
+
+If the human must do something by hand, add `--step` once per step, in order.
+Put commands in backticks. The board shows a copy button for each one.
+
+An option may carry one action that the factory does itself after the click.
+Use an action only when it fits. The label must say what it does ("Reload and continue").
+- `reload-plugin`: build and reload the factory plugin.
+- `start-ticket`: start a fresh builder (state `Ready`).
+- `retry-station`: start a fresh worker for the station (state `Ready` or `Verify`).
+No other action runs.
+
+An answer that sends the ticket to `Ready` parks it, unless the option starts it.
 Do not add a drop option. The plugin adds "Drop the ticket" to every card
 and refuses option labels with "drop" or "abandon".
 
 ```
-bb factory needs <id> --kind decide \
-  --ask "One line question" \
-  --option "Use option A:Build" --option "Use option B:Build" \
-  --next "What happens after the answer" \
-  --headline "Waiting on user: pick A or B for <what>" --bullet "<the fact they need>"
+bb factory needs F-3 --kind stuck \
+  --question "Can you log in to npm so the build can install packages?" \
+  --why "npm ci fails with E401. The token in ~/.npmrc expired." \
+  --where "The code change is done. The test run is blocked." \
+  --step "Run \`npm login\` in a terminal" \
+  --option "I logged in; start again | A fresh builder runs the tests. | Ready | start-ticket" \
+  --headline "Waiting on user: npm login for F-3" --bullet "npm ci fails with E401"
 ```
 
 Kinds: `decide`, `approve-action`, `stuck`, `conflict`. Then end your turn.

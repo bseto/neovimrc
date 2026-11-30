@@ -152,8 +152,8 @@ test("stall ladder: nudge, then requeue, then Needs human", () => {
 test("Needs human: answer resumes the claim; options cannot jump to Done", () => {
   const t = ticket();
   claim(t, "b", 0);
-  assert.throws(() => raiseNeeds(t, { kind: "decide", ask: "a", next: "n", options: [{ label: "x", to: "Done" }] }, 1), /target/);
-  raiseNeeds(t, { kind: "decide", ask: "Which API?", next: "Builder continues", options: [{ label: "v2", to: "Build" }, { label: "v1", to: "Ready" }] }, 1);
+  assert.throws(() => raiseNeeds(t, { kind: "decide", ask: "a?", why: "w.", where: "x", options: [{ label: "x", to: "Done", effect: "e" }] }, 1), /target/);
+  raiseNeeds(t, { kind: "decide", ask: "Which API?", why: "w.", where: "x", options: [{ label: "v2", to: "Build", effect: "e" }, { label: "v1", to: "Ready", effect: "e" }] }, 1);
   assert.equal(stallStep(t, 1e9, 10), null); // a paused ticket never stalls
   decide(t, 0, 2);
   assert.equal(t.state, "Build");
@@ -163,20 +163,20 @@ test("Needs human: answer resumes the claim; options cannot jump to Done", () =>
 test("every card has a built-in Drop to Dropped; workers cannot add their own drop", () => {
   const t = ticket();
   claim(t, "b", 0);
-  assert.throws(() => raiseNeeds(t, { kind: "decide", ask: "a", next: "n", options: [{ label: "Drop the ticket for now", to: "Ready" }] }, 1), /built-in/);
-  raiseNeeds(t, { kind: "stuck", ask: "No repo", next: "n", options: [{ label: "I fixed the path; retry", to: "Ready" }] }, 1);
+  assert.throws(() => raiseNeeds(t, { kind: "decide", ask: "a?", why: "w.", where: "x", options: [{ label: "Drop the ticket for now", to: "Ready", effect: "e" }] }, 1), /built-in/);
+  raiseNeeds(t, { kind: "stuck", ask: "No repo?", why: "w.", where: "x", options: [{ label: "I fixed the path; retry", to: "Ready", effect: "e" }] }, 1);
   assert.deepEqual(t.needs?.options.at(-1), DROP);
   decide(t, t.needs!.options.length - 1, 2);
   assert.equal(t.state, "Dropped");
   assert.equal(t.claim, null);
   assert.deepEqual(nextDispatches({ nextId: 2, tickets: [t] }), []);
-  assert.throws(() => raiseNeeds(t, { kind: "stuck", ask: "a", next: "n", options: [{ label: "x", to: "Ready" }] }, 3), /Dropped/);
+  assert.throws(() => raiseNeeds(t, { kind: "stuck", ask: "a?", why: "w.", where: "x", options: [{ label: "x", to: "Ready", effect: "e" }] }, 3), /Dropped/);
 });
 
 test("a Needs human answer to Ready parks the ticket: no auto-dispatch until a human starts it", () => {
   const t = ticket();
   claim(t, "b", 0);
-  raiseNeeds(t, { kind: "stuck", ask: "No repo", next: "n", options: [{ label: "Park; fix the path first", to: "Ready" }] }, 1);
+  raiseNeeds(t, { kind: "stuck", ask: "No repo?", why: "w.", where: "x", options: [{ label: "Park; fix the path first", to: "Ready", effect: "e" }] }, 1);
   decide(t, 0, 2);
   assert.equal(t.state, "Ready");
   assert.deepEqual(nextDispatches({ nextId: 2, tickets: [t] }), []);
@@ -185,9 +185,9 @@ test("a Needs human answer to Ready parks the ticket: no auto-dispatch until a h
 test("two cards in a row with no gate pass: the freed ticket is parked", () => {
   const t = ticket();
   claim(t, "b", 0);
-  raiseNeeds(t, { kind: "decide", ask: "a?", next: "n", options: [{ label: "go on", to: "Build" }] }, 1);
+  raiseNeeds(t, { kind: "decide", ask: "a?", why: "w.", where: "x", options: [{ label: "go on", to: "Build", effect: "e" }] }, 1);
   decide(t, 0, 2); // back to the paused state, claim kept
-  raiseNeeds(t, { kind: "decide", ask: "a again?", next: "n", options: [{ label: "skip to verify", to: "Verify" }] }, 3);
+  raiseNeeds(t, { kind: "decide", ask: "a again?", why: "w.", where: "x", options: [{ label: "skip to verify", to: "Verify", effect: "e" }] }, 3);
   assert.equal(t.needsInRow, 2);
   decide(t, 0, 4);
   assert.equal(t.state, "Verify");
@@ -218,7 +218,7 @@ test("human summary: kind prefix, at most 4 bullets, short lines, no thread ids"
   assert.throws(() => makeSummary("Done: x", ["y".repeat(101)], 1), /too long/);
   const t = ticket();
   t.summary = s;
-  raiseNeeds(t, { kind: "decide", ask: "a?", options: [{ label: "go", to: "Ready" }], next: "n" }, 2);
+  raiseNeeds(t, { kind: "decide", ask: "a?", options: [{ label: "go", to: "Ready", effect: "e" }], why: "w.", where: "x" }, 2);
   assert.equal(t.summary, null); // a stale summary never sits on a new state
 });
 

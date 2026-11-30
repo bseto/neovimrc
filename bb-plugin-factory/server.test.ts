@@ -8,10 +8,14 @@ import { join } from "node:path";
 import plugin from "./server.ts";
 import type { Board, Ticket } from "./lib/factory.ts";
 
+const NEEDS = ["--kind", "decide", "--question", "A or B?", "--why", "Both work.", "--where", "Build passes; the API choice is blocked.", "--headline", "Waiting on user: A or B"];
+
 async function host() {
+  // The fake Foreman answers any message by saving a handoff note.
+  const send = async () => void (await bb.storage.kv.set("foremanNote", { text: "note", at: Date.now() }));
   const { bb, harness } = createFakePluginHost({
     pluginId: "factory",
-    sdk: { threads: { send: async () => ({}), get: async () => ({ archivedAt: null, status: "idle" }), archive: async () => ({}) } },
+    sdk: { threads: { send, get: async () => ({ archivedAt: null, status: "idle" }), archive: async () => ({}), clearContext: async () => ({}) } },
   });
   const t: Ticket = {
     id: "F-1", title: "t", body: "", jira: null, repo: "/r", projectId: "p", state: "Build",
@@ -22,7 +26,7 @@ async function host() {
   await bb.storage.kv.set("foremanThreadId", "fore");
   await plugin(bb);
   const run = harness.behavior.runCli;
-  const needs = await run(["needs", "F-1", "--kind", "decide", "--ask", "A or B?", "--option", "A:Build", "--next", "n", "--headline", "Waiting on user: A or B"], { threadId: "w" });
+  const needs = await run(["needs", "F-1", ...NEEDS, "--option", "A | The builder goes on with A. | Build"], { threadId: "w" });
   assert.equal(needs.exitCode, 0, needs.stderr);
   return { harness, run, kv: bb.storage.kv, board: async () => (await bb.storage.kv.get<Board>("board"))!.tickets[0] };
 }
@@ -76,4 +80,33 @@ test("edit: validates repo and changes an unclaimed Ready ticket", async () => {
   t = await board();
   assert.deepEqual([t.body, t.jira, t.log.at(-1)?.text], ["b", null, "edited: body, jira"]);
   await assert.rejects(harness.behavior.callRpc("edit", { id: "F-1", title: "New" }, { experimental_caller: { kind: "plugin", pluginId: "x" } }), /board/);
+});
+
+test("needs: refused without question, why or where, and for actions outside the allow-list", async () => {
+  const { run, kv } = await host();
+  const b = (await kv.get<Board>("board"))!;
+  Object.assign(b.tickets[0], { state: "Build", needs: null });
+  await kv.set("board", b);
+  const opt = ["--option", "A | The builder goes on. | Build"];
+  const without = (flag: string) => NEEDS.filter((_, i) => NEEDS[i] !== flag && NEEDS[i - 1] !== flag);
+  for (const flag of ["--question", "--why", "--where"]) {
+    assert.match((await run(["needs", "F-1", ...without(flag), ...opt], { threadId: "w" })).stderr ?? "", new RegExp(`Refused.*${flag}`));
+  }
+  assert.match((await run(["needs", "F-1", ...NEEDS, "--question", "Not a question", ...opt], { threadId: "w" })).stderr ?? "", /--question/);
+  assert.match((await run(["needs", "F-1", ...NEEDS, "--option", "A | | Build"], { threadId: "w" })).stderr ?? "", /effect/);
+  assert.match((await run(["needs", "F-1", ...NEEDS, "--option", "Run it | It runs. | Build | rm-rf"], { threadId: "w" })).stderr ?? "", /action must be one of/);
+  const ok = await run(["needs", "F-1", ...NEEDS, "--step", "Run `npm ci`", "--option", "Start again | A fresh builder starts. | Ready | start-ticket"], { threadId: "w" });
+  assert.equal(ok.exitCode, 0, ok.stderr);
+});
+
+test("handoff and reload are human-only; handoff waits for the note, then clears the Foreman", async () => {
+  const { harness, run } = await host();
+  const plugin = { experimental_caller: { kind: "plugin", pluginId: "x" } } as const;
+  await assert.rejects(harness.behavior.callRpc("handoff", null, plugin), /board/);
+  await assert.rejects(harness.behavior.callRpc("reload", null, plugin), /board/);
+  assert.deepEqual(await harness.behavior.callRpc("handoff", null), { threadId: "fore" });
+  assert.deepEqual(harness.inspection.sdk.callsTo("threads.clearContext"), [[{ threadId: "fore" }]]);
+  assert.match((await run(["note", "--set", Array(11).fill("x").join("\n")], { threadId: "fore" })).stderr ?? "", /more than 10 lines/);
+  assert.equal((await run(["note", "--set", "watch F-2"], { threadId: "fore" })).exitCode, 0);
+  assert.equal((await run(["note"], {})).stdout, "watch F-2");
 });

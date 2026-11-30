@@ -150,6 +150,26 @@ function EditForm({ t, act, done }: { t: Ticket; act: Actions; done: () => void 
   );
 }
 
+/** Text with `code` parts; each code part gets a copy button. */
+function CopyText({ text }: { text: string }) {
+  return (
+    <>
+      {text.split(/(`[^`]+`)/).map((part, i) => {
+        if (!/^`[^`]+`$/.test(part)) return <span key={i}>{part}</span>;
+        const code = part.slice(1, -1);
+        return (
+          <span key={i} className="inline-flex max-w-full items-center gap-0.5 rounded bg-muted px-1 align-middle">
+            <code className="break-all text-[11px]">{code}</code>
+            <button type="button" aria-label={`Copy ${code}`} title="Copy" className="shrink-0 rounded p-0.5 text-muted-foreground hover:bg-state-hover hover:text-foreground" onClick={() => void navigator.clipboard.writeText(code)}>
+              <Icon name="Copy" className="size-3" />
+            </button>
+          </span>
+        );
+      })}
+    </>
+  );
+}
+
 function TicketCard({ t, s, now, act }: { t: Ticket; s: FactoryState; now: number; act: Actions }) {
   const navigate = useBbNavigate();
   const [open, setOpen] = useState(t.state === "Needs human");
@@ -182,15 +202,29 @@ function TicketCard({ t, s, now, act }: { t: Ticket; s: FactoryState; now: numbe
           ) : null}
           {t.needs ? (
             <div className="flex flex-col gap-1.5">
-              <div className="cos-sec">I need you to answer</div>
-              <div className="font-semibold leading-snug text-foreground">{t.needs.ask}</div>
+              <div className="cos-sec">Question</div>
+              <div className="font-semibold leading-snug text-foreground"><CopyText text={t.needs.ask} /></div>
+              {t.needs.why ? (
+                <>
+                  <div className="cos-sec">Why</div>
+                  <div className="leading-snug text-muted-foreground"><CopyText text={t.needs.why} /></div>
+                </>
+              ) : null}
+              <div className="cos-sec">Where we are</div>
+              <div className="leading-snug text-muted-foreground"><CopyText text={t.needs.where ?? t.needs.next ?? ""} /></div>
+              {t.needs.steps?.length ? (
+                <ol className="ml-4 list-decimal space-y-0.5 leading-relaxed text-foreground marker:text-muted-foreground">
+                  {t.needs.steps.map((step, i) => <li key={i}><CopyText text={step} /></li>)}
+                </ol>
+              ) : null}
+              <div className="cos-sec">Options</div>
               {t.needs.options.map((o, i) => (
-                <Button key={i} size="sm" variant="outline" className="h-auto justify-between gap-2 py-1 text-left" onClick={() => act.decide(t.id, i)}>
-                  <span className="min-w-0 whitespace-normal">{o.label}</span>
-                  <span className="shrink-0 text-muted-foreground">→ {o.to}</span>
+                <Button key={i} size="sm" variant={o.action ? "secondary" : "outline"} className="h-auto flex-col items-start gap-0.5 py-1 text-left" onClick={() => act.decide(t.id, i)}>
+                  <span className="flex min-w-0 items-center gap-1 whitespace-normal font-semibold">{o.action ? <Icon name="Play" className="size-3 shrink-0" /> : null}{o.label}</span>
+                  <span className="min-w-0 whitespace-normal font-normal text-muted-foreground">{o.effect ?? `→ ${o.to}`}</span>
                 </Button>
               ))}
-              <div className="text-[11px] text-muted-foreground">Next: {t.needs.next} · {ago(now - t.needs.at)} ago</div>
+              <div className="text-[11px] text-muted-foreground">Asked {ago(now - t.needs.at)} ago</div>
             </div>
           ) : null}
           {t.evidence.length ? (
@@ -357,6 +391,11 @@ function FactoryPage() {
   const { rpc, data, error, report, refetch } = useFactory();
   const navigate = useBbNavigate();
   const [tab, setTab] = useState<"board" | "floor">("board");
+  const [busy, setBusy] = useState<"handoff" | "reload" | null>(null);
+  const run = (k: "handoff" | "reload") => {
+    setBusy(k);
+    rpc.call(k).then(refetch, report).finally(() => setBusy(null));
+  };
   const now = Date.now();
   const act: Actions = {
     edit: (id, f) => rpc.call("edit", { id, ...f }).then(refetch, (e) => { report(e); throw e; }),
@@ -381,10 +420,16 @@ function FactoryPage() {
             {data?.foremanThreadId ? "Open Foreman" : "Start Foreman"}
           </Button>
           {data?.foremanThreadId ? (
-            <Button size="sm" variant="ghost" onClick={() => rpc.call("foreman_clear").then(refetch, report)}>Clear Foreman</Button>
+            <Button size="sm" variant="ghost" disabled={busy !== null} onClick={() => run("handoff")}>
+              {busy === "handoff" ? "Waiting for handoff…" : "Handoff + clear Foreman"}
+            </Button>
           ) : null}
+          <Button size="sm" variant="outline" disabled={busy !== null} onClick={() => run("reload")}>
+            <Icon name="RefreshCw" className="size-3.5" />
+            {busy === "reload" ? "Reloading…" : "Reload factory"}
+          </Button>
         </div>
-        {error === null ? null : <p role="alert" className="mt-3 text-sm text-destructive">{error}</p>}
+        {error === null ? null : <p role="alert" className="mt-3 whitespace-pre-wrap text-sm text-destructive"><CopyText text={error} /></p>}
         <div className="mt-3">
           {data === null ? (
             <p className="rounded-lg border border-dashed border-border px-4 py-6 text-center text-sm text-muted-foreground">Loading…</p>

@@ -13,6 +13,8 @@ The user answers Needs human cards on the Factory board, not through you.
 
 Your chat can be cleared at any time. The board and memory are your only
 state. Put a fact on a ticket or in memory, or it is lost.
+When the factory asks for a handoff, save a note of 10 lines or fewer with
+`bb factory note --set "<text>"`, then end your turn. Your next session gets it.
 
 ## Start (each new session)
 

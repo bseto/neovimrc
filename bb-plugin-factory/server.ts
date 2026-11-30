@@ -4,13 +4,13 @@ import { spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { mkdir, readFile, realpath, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { isAbsolute, join } from "node:path";
+import { basename, dirname, isAbsolute, join } from "node:path";
 import { defineRpcContract, type BbPluginApi, type ExperimentalPluginRpcHandlerContext } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import {
-  addOutput, applyStall, claim, decide, held, heartbeat, HUMAN_ONLY, insideRoot, isFinal, makeSummary, markOutput, NEEDS_LIMIT, nextDispatches, OUTPUT_KINDS, raiseNeeds, REASONS, reject,
+  ACTIONS, addOutput, applyStall, claim, decide, held, heartbeat, HUMAN_ONLY, insideRoot, isFinal, makeSummary, markOutput, NEEDS_LIMIT, nextDispatches, OUTPUT_KINDS, raiseNeeds, REASONS, reject,
   serialStore, settle, STATES, stallStep, stationFor, submit, waitsOn, WIP_LIMIT,
-  type Board, type Evidence, type Option, type Output, type Reason, type State, type Ticket,
+  type Action, type Board, type Evidence, type Option, type Output, type Reason, type State, type Ticket,
 } from "./lib/factory.ts";
 
 export type { Board, Evidence, Output, Ticket };
@@ -29,7 +29,8 @@ export const rpcContract = defineRpcContract({
   decide: { input: z.object({ id: z.string(), index: z.number().int().min(0) }), output: z.object({ state: z.string() }) },
   evidence_log: { input: z.object({ id: z.string(), evidenceId: z.string() }), output: z.object({ text: z.string() }) },
   foreman_open: { input: z.null(), output: z.object({ threadId: z.string() }) },
-  foreman_clear: { input: z.null(), output: z.object({ threadId: z.string() }) },
+  handoff: { input: z.null(), output: z.object({ threadId: z.string() }) },
+  reload: { input: z.null(), output: z.object({ ok: z.boolean() }) },
   mark: { input: z.object({ id: z.string(), index: z.number().int().min(0) }), output: z.object({ state: z.string() }) },
   edit: {
     input: z.object({ id: z.string(), title: z.string().optional(), body: z.string().optional(), repo: z.string().optional(), jira: z.string().optional() }),
@@ -44,6 +45,12 @@ const MAX_LOG = 4 * 1024 * 1024;
 const PR_TTL = 10 * 60_000;
 const FAIL_BACKOFF = 5 * 60_000;
 const FOREMAN_MODEL = "claude-sonnet-5-5";
+const HANDOFF_MS = 2 * 60_000;
+const NOTE_LINES = 10;
+// The bundle runs from dist/; the plugin folder is its parent.
+const SELF = basename(import.meta.dirname) === "dist" ? dirname(import.meta.dirname) : import.meta.dirname;
+export const RELOAD_COMMAND = `bb plugin build ${SELF} && bb plugin reload factory`;
+type Note = { text: string; at: number };
 const text = (t: string) => [{ type: "text" as const, mentions: [], text: t }];
 
 /** Runs argv without a shell in `cwd`; returns the exit code and combined output (capped). */
@@ -96,8 +103,15 @@ function line(t: Ticket, now: number): string {
 
 function detail(t: Ticket): string {
   const ev = t.evidence.map((e) => `  ${e.id} ${e.station} exit ${e.exitCode} \`${e.command}\` sha ${e.sha?.replace(/^(\w{8})\w*/, "$1") ?? "-"} thread ${e.threadId} log ${e.logPath}`);
-  const needs = t.needs
-    ? [`Needs human (${t.needs.kind}, from ${t.needs.from}): ${t.needs.ask}`, ...t.needs.options.map((o, i) => `  ${i + 1}. ${o.label} -> ${o.to}`), `Next: ${t.needs.next}`]
+  const n = t.needs;
+  const needs = n
+    ? [
+        `Needs human (${n.kind}, from ${n.from}): ${n.ask}`,
+        n.why ? `Why: ${n.why}` : "",
+        `Where we are: ${n.where ?? n.next ?? ""}`,
+        ...(n.steps ?? []).map((s, i) => `  step ${i + 1}. ${s}`),
+        ...n.options.map((o, i) => `  ${i + 1}. ${o.label}: ${o.effect ?? `-> ${o.to}`}${o.action ? ` [does ${o.action}]` : ""}`),
+      ]
     : [];
   return [
     `${t.id}: ${t.title}`,
@@ -128,11 +142,14 @@ const usage = `Usage:
   bb factory submit <id> --note <handoff> --headline "<Done|To do|Waiting on X|Failed>: <one sentence>" [--bullet <fact>]...(max 4)
                                            worker: pass the station gate; the note is for the next worker, the headline and bullets for the human
   bb factory reject <id> --note <why> [--headline ... --bullet ...]  verifier: send back to the builder as rework
-  bb factory needs <id> --kind <${REASONS.join("|")}> --ask <text> --option "<label>:<Ready|Build|Verify>"... --next <text> --headline "<Done|To do|Waiting on X|Failed>: <one sentence>" [--bullet <fact>]...(max 4)
+  bb factory needs <id> --kind <${REASONS.join("|")}> --question "<ends with ?>" --why "<1-2 sentences>" --where "<done and blocked>"
+                    --option "<label> | <what happens next> | <Ready|Build|Verify>[ | <${ACTIONS.join("|")}>]"... [--step <how-to>]...
+                    --headline "<Done|To do|Waiting on X|Failed>: <one sentence>" [--bullet <fact>]...(max 4)
   bb factory output <id> <${OUTPUT_KINDS.join("|")}> [<link>] [--reason <text>]  worker: record what the ticket made
   bb factory foreman                       show the Foreman (the plugin re-creates it when needed)
+  bb factory note [--set "<text>"]         show or set the Foreman's handoff note (max ${NOTE_LINES} lines; injected in its next session)
 
-Only the human answers Needs human cards, marks outputs final and clears the Foreman, on the Factory board.
+Only the human answers Needs human cards, marks outputs final, reloads the plugin and clears the Foreman, on the Factory board.
 
 Ready tickets start by themselves (WIP ${WIP_LIMIT} in Build + Verify; no new starts at ${NEEDS_LIMIT} Needs human cards).
 Verify starts after Build. Non-final outputs wait in Shipping; Done comes when all are final.`;
@@ -146,6 +163,7 @@ export default async function plugin(bb: BbPluginApi) {
   let holders = new Set<string>();
   const prev = new Map<string, State>(); // last seen state per ticket, to spot transitions
   let foremanBrief = "";
+  let foremanNote = (await bb.storage.kv.get<Note>("foremanNote")) ?? null;
   const store = serialStore(bb.storage.kv, (b: Board) => {
     bb.realtime.publish(CHANGED, {});
     onBoard(b);
@@ -327,7 +345,17 @@ export default async function plugin(bb: BbPluginApi) {
     });
   }
 
+  /** An option's action runs first (reload builds before the answer applies); a start runs after it. */
   async function decideAndTell(id: string, index: number) {
+    const action: Action | undefined = (await store.read()).tickets.find((x) => x.id === id.toUpperCase())?.needs?.options[index]?.action;
+    if (action === "reload-plugin") await buildSelf();
+    const t = await answer(id, index);
+    if ((action === "start-ticket" || action === "retry-station") && t.claim === null) await dispatch(t.id, true);
+    if (action === "reload-plugin") reloadSoon();
+    return t;
+  }
+
+  async function answer(id: string, index: number) {
     let holder: string | null = null;
     const { o, t } = await store.ticket(id, (t) => {
       holder = t.claim?.threadId ?? null;
@@ -376,7 +404,32 @@ export default async function plugin(bb: BbPluginApi) {
     await bb.sdk.threads.clearContext({ threadId: id });
     return id;
   }
-  bb.agents.contributeInstructions(({ threadId }) => (threadId === foremanId ? foremanBrief || null : null));
+  bb.agents.contributeInstructions(({ threadId }) => {
+    if (threadId !== foremanId) return null;
+    return [foremanBrief, foremanNote ? `# Handoff note from your last session (${new Date(foremanNote.at).toLocaleString()})\n${foremanNote.text}` : ""].filter(Boolean).join("\n\n") || null;
+  });
+
+  /** Asks the Foreman for a handoff note, waits until it saved one and is idle, then clears its context. */
+  async function handoffForeman(): Promise<string> {
+    const id = await ensureForeman();
+    const start = Date.now();
+    await say(id, `[factory] The human pressed "Handoff + clear Foreman". Save a handoff note for your next session (${NOTE_LINES} lines or fewer: open asks, promises, what to watch) with \`bb factory note --set "<text>"\`. Then end your turn. Your context is cleared after that.`);
+    for (;;) {
+      const saved = ((await bb.storage.kv.get<Note>("foremanNote"))?.at ?? 0) >= start;
+      const { status } = await bb.sdk.threads.get({ threadId: id });
+      if (saved && (status === "idle" || status === "error")) break;
+      if (Date.now() - start > HANDOFF_MS) throw new Error(`The Foreman did not ${saved ? "go idle" : "save a note"} within 2 min. Its context was not cleared.`);
+      await new Promise((r) => setTimeout(r, 2000));
+    }
+    return clearForeman();
+  }
+
+  /** Same as `bb plugin build && bb plugin reload factory`. The reload restarts this plugin, so it runs after the reply. */
+  async function buildSelf() {
+    const r = await capture([process.env.BB_CLI || "bb", "plugin", "build", SELF], SELF);
+    if (r.exitCode !== 0) throw new Error(`Build failed. Run \`${RELOAD_COMMAND}\` by hand.\n${r.out.slice(-1500)}`);
+  }
+  const reloadSoon = () => void setTimeout(() => void bb.sdk.plugins.reload({ pluginId: bb.pluginId }).catch((e) => bb.log.warn(`reload: ${e}`)), 500);
   bb.events.on("thread.idle", ({ thread }) => {
     if (archiveLater.delete(thread.id)) void bb.sdk.threads.archive({ threadId: thread.id }).catch(() => {});
     if (thread.id !== foremanId) return;
@@ -471,7 +524,13 @@ export default async function plugin(bb: BbPluginApi) {
       return { text: (await readFile(file, "utf8")).slice(-200_000) };
     },
     foreman_open: async () => ({ threadId: await ensureForeman() }),
-    foreman_clear: async (_, ctx) => (human(ctx), { threadId: await clearForeman() }),
+    handoff: async (_, ctx) => (human(ctx), { threadId: await handoffForeman() }),
+    reload: async (_, ctx) => {
+      human(ctx);
+      await buildSelf();
+      reloadSoon();
+      return { ok: true };
+    },
     mark: async ({ id, index }, ctx) => (human(ctx), { state: await store.ticket(id, (t) => (markOutput(t, index, Date.now()), t.state)) }),
     edit: async ({ id, ...f }, ctx) => (human(ctx), { state: (await editTicket(id, f)).state }),
   });
@@ -528,6 +587,7 @@ export default async function plugin(bb: BbPluginApi) {
       { name: "needs", summary: "Raise a Needs human card", usage: `bb factory needs <id> --kind <${REASONS.join("|")}> --ask <text> --option "<label>:<state>"... --next <text> --headline "<Done|To do|Waiting on X|Failed>: <one sentence>" [--bullet <fact>]...(max 4)` },
       { name: "output", summary: "Record what the ticket made", usage: `bb factory output <id> <${OUTPUT_KINDS.join("|")}> [<link>] [--reason <text>]` },
       { name: "foreman", summary: "Show the Foreman", usage: "bb factory foreman" },
+      { name: "note", summary: "Show or set the Foreman's handoff note", usage: `bb factory note [--set "<text>"]` },
     ],
     async run(argv, ctx) {
       const dash = argv.indexOf("--");
@@ -605,16 +665,16 @@ export default async function plugin(bb: BbPluginApi) {
           }
           case "needs": {
             if (!id) break;
-            const f = flags(args, ["kind", "ask", "option", "next", "headline", "bullet"]);
+            const f = flags(args, ["kind", "question", "why", "where", "option", "step", "headline", "bullet"]);
             const summary = makeSummary(f.one("headline"), f.all("bullet"), now);
             const options: Option[] = f.all("option").map((raw) => {
-              const at = raw.lastIndexOf(":");
-              const to = raw.slice(at + 1).trim() as State;
-              if (at < 1 || !STATES.includes(to)) throw new Error(`Bad --option "${raw}"; use "<label>:<Ready|Build|Verify>".`);
-              return { label: raw.slice(0, at).trim(), to };
+              const [label = "", effect = "", to = "", action, ...extra] = raw.split("|").map((x) => x.trim());
+              if (!label || !STATES.includes(to as State) || extra.length) throw new Error(`Bad --option "${raw}"; use "<label> | <what happens next> | <Ready|Build|Verify>[ | <action>]".`);
+              return { label, effect, to: to as State, ...(action ? { action: action as Action } : {}) };
             });
+            const steps = f.all("step");
             const t = await store.ticket(id, (t) => {
-              raiseNeeds(t, { kind: f.one("kind") as Reason, ask: f.one("ask"), options, next: f.one("next") }, now);
+              raiseNeeds(t, { kind: f.one("kind") as Reason, ask: f.one("question"), why: f.one("why"), where: f.one("where"), options, ...(steps.length ? { steps } : {}) }, now);
               t.summary = summary;
               return structuredClone(t);
             });
@@ -631,6 +691,15 @@ export default async function plugin(bb: BbPluginApi) {
           case "decide":
           case "mark":
             return { exitCode: 1, stderr: HUMAN_ONLY[command] };
+          case "note": {
+            if (id === undefined) return ok(foremanNote, foremanNote?.text ?? "No handoff note.");
+            const text = id === "--set" ? (args[0] ?? "").trim() : "";
+            if (text === "" || args.length > 1) break;
+            if (text.split("\n").length > NOTE_LINES) throw new Error(`The note has more than ${NOTE_LINES} lines. Make it shorter.`);
+            foremanNote = { text, at: Date.now() };
+            await bb.storage.kv.set("foremanNote", foremanNote);
+            return ok(foremanNote, "Handoff note saved. Your next session gets it in its instructions.");
+          }
           case "foreman": {
             if (id === "--clear") return { exitCode: 1, stderr: "Refused: clear the Foreman on the Factory board." };
             const threadId = await ensureForeman();
