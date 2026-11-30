@@ -1123,6 +1123,15 @@ function TicketWindow({ s, id, act, rpc, report, refetch, compact, open, items, 
             <Button size="sm" className="rounded-none" disabled={blocked.length > 0} onClick={() => call(rpc.call("start_now", { id: t.id }))}><Icon name="Play" className="size-3.5" /> Start now</Button>
           </footer>
         ) : null}
+        {t.state === "Done" || t.state === "Dropped" || t.state === "Archived" ? (
+          <footer className="flex shrink-0 flex-wrap items-center gap-2 border-t border-border px-4 py-3 md:px-5">
+            <span className="flex-1" />
+            <Button size="sm" variant="outline" className="rounded-none" onClick={() => act.archive(t.id, t.state !== "Archived")}>
+              <Icon name="Archive" className="size-3.5" />
+              {t.state !== "Archived" ? "Archive" : `Move back to ${archivedFrom(t)}`}
+            </Button>
+          </footer>
+        ) : null}
       </div>
     </>
   );
