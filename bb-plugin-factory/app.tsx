@@ -13,6 +13,8 @@ import type { Stage } from "./lib/models";
 import { useIsCompactViewport } from "@/components/ui/hooks/use-compact-viewport";
 
 const COL_STAGE: Partial<Record<string, Stage>> = { Plan: "plan", Build: "build", Verify: "verify", Shipping: "ship" };
+const COL_VAR: Record<string, string> = { Plan: "plan", Ready: "ready", Build: "build", Verify: "verify", "Needs human": "needs", Shipping: "ship", Done: "done", Archived: "ready" };
+const Corners = () => <>{["tl", "tr", "bl", "br"].map((c) => <i key={c} className={`fx-c ${c}`} aria-hidden />)}</>;
 const COLUMNS = ["Plan", "Ready", "Build", "Verify", "Needs human", "Shipping", "Done"] as const;
 
 function useFactory() {
@@ -69,9 +71,34 @@ const BOARD_CSS = `
 .dark .cos-board .cos-card { box-shadow: 0 0 14px -4px color-mix(in srgb, var(--cos-ac) 55%, transparent); }
 `;
 
+// Mockup look (Software Factory v2, Industry design system tokens copied; no external font loads).
+// Scoped under .fx: it forces the dark palette so the board looks the same in any bb theme.
+const FX_CSS = `
+.fx {
+  --fx-plan:#e5c07b; --fx-ready:#b794f6; --fx-build:#7aa2f7; --fx-verify:#5ed3e6; --fx-needs:#ff8c52; --fx-ship:#f78fb3; --fx-done:#b5e06a;
+  --fx-mark:#7c7f98; --fx-head:"Barlow Condensed","Arial Narrow","Roboto Condensed",system-ui,sans-serif; --fx-mono:ui-monospace,Menlo,monospace;
+  --background:#1e2031; --foreground:#e4e6f0; --card:#25273a; --muted:#2b2d42; --muted-foreground:#9396ae; --border:#383b52; --input:#4a4d66; --secondary:#2b2d42; --secondary-foreground:#e4e6f0; --state-hover:#2b2d42;
+  color:#e4e6f0; background-color:#1e2031;
+  background-image:linear-gradient(#2a2c40 1px,transparent 1px),linear-gradient(90deg,#2a2c40 1px,transparent 1px); background-size:24px 24px;
+}
+.fx .fx-c { position:absolute; width:11px; height:11px; color:var(--fx-mark); pointer-events:none; z-index:1; }
+.fx .fx-c::before,.fx .fx-c::after { content:""; position:absolute; background:currentColor; }
+.fx .fx-c::before { left:5px; top:0; width:1px; height:100%; }
+.fx .fx-c::after { top:5px; left:0; width:100%; height:1px; }
+.fx .fx-c.tl { top:-6px; left:-6px; } .fx .fx-c.tr { top:-6px; right:-6px; } .fx .fx-c.bl { bottom:-6px; left:-6px; } .fx .fx-c.br { bottom:-6px; right:-6px; }
+.fx .fx-mono { font-family:var(--fx-mono); }
+.fx .fx-label { font-family:var(--fx-mono); font-size:11px; font-weight:700; letter-spacing:.14em; text-transform:uppercase; }
+.fx .fx-count { font-family:var(--fx-mono); font-size:10px; background:#383b52; color:#c3c5d6; padding:1px 6px; }
+.fx .fx-title { font-family:var(--fx-head); font-weight:700; font-size:16px; line-height:1.15; }
+.fx .fx-tag { border:1px solid #4a4d66; padding:0 5px; font-size:10px; color:#c3c5d6; }
+.fx .fx-bar { height:2px; background:#383b52; } .fx .fx-bar > i { display:block; height:100%; background:var(--cos-ac); }
+.fx .cos-card, .fx .fx-col { border-radius:0; }
+`;
+
 type Tone = "needs" | "running" | "idle" | "ok" | "bad" | "pr";
 const TONE: Record<(typeof COLUMNS)[number] | "Archived", Tone> = { Plan: "running", Ready: "idle", Build: "running", Verify: "running", "Needs human": "needs", Shipping: "pr", Done: "ok", Archived: "idle" };
 const accent = (tone: Tone) => ({ "--cos-ac": `var(--cos-c-${tone})` }) as CSSProperties;
+const colAccent = (col: string) => ({ "--cos-ac": `var(--fx-${COL_VAR[col]})` }) as CSSProperties;
 
 function Chip({ children, className }: { children: ReactNode; className?: string }) {
   return <span className={cn("rounded px-1.5 py-0.5 text-[10px] font-medium", className)}>{children}</span>;
@@ -191,28 +218,31 @@ function TicketCard({ t, s, now, act, openModels }: { t: Ticket; s: FactoryState
   const live = t.state === "Needs human" || ((t.state === "Build" || t.state === "Verify") && t.claim !== null);
   return (
     <div
-      className={cn("cos-card flex min-w-0 shrink-0 flex-col gap-2 rounded-lg border border-l-[3px] border-border bg-card p-4 text-xs hover:border-ring", live && "cos-pulse", t.state === "Dropped" && "opacity-50")}
-      style={{ borderLeftColor: "var(--cos-ac)" }}
+      className={cn("cos-card relative flex min-w-0 shrink-0 flex-col gap-2 border border-border bg-card p-3 text-xs hover:border-ring", live && "cos-pulse", t.state === "Dropped" && "opacity-50")}
     >
-      <button type="button" aria-expanded={open} onClick={() => setOpen(!open)} className="flex min-w-0 flex-col gap-1 text-left">
+      <Corners />
+      <button type="button" aria-expanded={open} onClick={() => { setOpen(!open); if (t.state === "Ready") openModels({ kind: "ticket", id: t.id }); }} className="flex min-w-0 flex-col gap-1 text-left">
         <span className="flex w-full min-w-0 items-center gap-1.5">
-          <span className="shrink-0 font-mono text-[11px] font-semibold text-muted-foreground">{t.id}</span>
-          <span className="shrink-0 rounded bg-secondary px-1.5 py-0.5 text-[10px] font-medium">{t.kind ?? "code"}</span>
-          <span className="cos-glow min-w-0 flex-1 truncate text-sm font-semibold" style={{ color: "var(--cos-ac)" }}>{t.title}</span>
-          {t.jira ? <Chip className="shrink-0 bg-secondary">{t.jira}</Chip> : null}
+          <span className="fx-mono shrink-0 text-[11px] text-muted-foreground">{t.id}</span>
+          <span className="fx-tag shrink-0">{t.kind ?? "code"}</span>
+          <span className="flex-1" />
+          {t.jira ? <span className="fx-mono shrink-0 bg-secondary px-1.5 text-[10px]">{t.jira}</span> : null}
         </span>
-        <span className="font-mono text-[10px] text-muted-foreground" title={t.state === "Done" ? "Done time" : "Last change"}>
-          {t.state === "Done" ? "Done " : ""}{stampAt(t) === null ? "-" : new Date(stampAt(t)!).toLocaleString()}
+        <span className="fx-title w-full" style={{ color: "var(--cos-ac)" }}>{t.title}</span>
+        <span className="fx-mono text-[10px] text-muted-foreground" title={t.state === "Done" ? "Done time" : "Last change"}>
+          {t.claim ? `working ${ago(now - t.claim.since)}` : `${t.state === "Done" ? "Done " : ""}${stampAt(t) === null ? "-" : new Date(stampAt(t)!).toLocaleString()}`}
         </span>
         <span className="w-full truncate font-semibold leading-snug text-foreground">{headline(t, s)}</span>
       </button>
       <div className="flex min-w-0 flex-wrap items-center gap-1 text-[10px]">
-        <span className="inline-flex overflow-hidden rounded border border-border">
+        <span className="inline-flex border border-input">
           <span className="px-1.5 py-0.5">{repoTagOf(t)}</span>
-          {t.projectTag ? <span className="border-l border-border bg-muted px-1.5 py-0.5">{t.projectTag}</span> : null}
+          {t.projectTag ? <span className="border-l border-input bg-muted px-1.5 py-0.5">{t.projectTag}</span> : null}
         </span>
-        {stage ? <span className="text-muted-foreground" title={t.models?.[stage] ? "Ticket override" : "Resolved: ticket > project > repo > column"}>{chip(resolve(s.models, t, stage))}{t.models?.[stage] ? " · override" : ""}</span> : null}
+        {Object.keys(t.models ?? {}).map((st) => <span key={st} className="border border-dashed px-1.5 py-0.5" style={{ color: "var(--cos-ac)", borderColor: "var(--cos-ac)" }}>Override: {STAGE_LABEL[st as Stage] ?? st}</span>)}
+        {stage ? <span className="text-muted-foreground" title="Resolved: ticket > project > repo > column">{chip(resolve(s.models, t, stage))}</span> : null}
       </div>
+      {t.claim ? <div className="fx-bar" title={`${t.claim.station} station`}><i style={{ width: `${({ plan: 33, build: 66, verify: 100 } as const)[t.claim.station]}%` }} /></div> : null}
       {href !== null && (t.state === "Done" || t.state === "Archived") ? (
         <a href={href} target="_blank" rel="noreferrer" className="w-fit text-[11px] font-medium text-primary hover:underline" onClick={(e) => e.stopPropagation()}>Open artifact ↗</a>
       ) : null}
@@ -377,7 +407,7 @@ function ReposStrip({ s, open }: { s: FactoryState; open: (t: Target) => void })
   const repos = [...new Set(live.map(repoTagOf))].sort();
   const dot = <span title="Has custom defaults" className="inline-block size-1.5 bg-primary" />;
   return (
-    <footer className="mt-3 flex flex-wrap items-center gap-2 border-t border-border pt-3 text-xs">
+    <footer className="mt-2 flex shrink-0 flex-wrap items-center gap-2 border-t border-border pt-3 text-xs">
       <span className="cos-sec">Repos &amp; projects</span>
       <Button size="sm" variant="outline" onClick={() => open({ kind: "column", stages: [...STAGES], title: "All columns" })}>Column defaults</Button>
       {repos.map((r) => {
@@ -399,29 +429,52 @@ function ReposStrip({ s, open }: { s: FactoryState; open: (t: Target) => void })
   );
 }
 
-// Columns keep a readable width; a narrow screen scrolls sideways instead of squeezing six columns.
-function BoardView({ s, now, act, showArchived, openModels }: { s: FactoryState; now: number; act: Actions; showArchived: boolean; openModels: (t: Target) => void }) {
+/** Small panel under a column header: the column's default model and effort (the settings ticket's rpc). */
+function ColumnPanel({ s, stage, rpc, report, refetch }: { s: FactoryState; stage: Stage; rpc: ReturnType<typeof useRpc<typeof rpcContract>>; report: (e: unknown) => void; refetch: () => void }) {
+  const cur = s.models.column[stage];
+  const set = (field: "model" | "effort", value: string) => void rpc.call("set_model", { scope: "column", key: "", stage, field, value }).then(refetch, report);
   return (
-    <div className="cos-board -mx-4 flex snap-x snap-mandatory items-start gap-3 overflow-x-auto px-4 pb-2 md:mx-0 md:px-0">
+    <div role="group" aria-label={`${STAGE_LABEL[stage]} column settings`} className="flex flex-col gap-1 border border-input bg-background p-2 text-[11px]">
+      <span className="fx-label text-muted-foreground">Default model</span>
+      <select aria-label="Default model" className={SELECT} value={cur.model} onChange={(e) => set("model", e.target.value)}>{MODELS.map((m) => <option key={m} value={m}>{modelLabel(m)}</option>)}</select>
+      <select aria-label="Default effort" className={SELECT} value={cur.effort} onChange={(e) => set("effort", e.target.value)}>{EFFORTS.map((x) => <option key={x} value={x}>{x}</option>)}</select>
+    </div>
+  );
+}
+
+// Each column scrolls on its own; narrow screens scroll the row sideways.
+function BoardView({ s, now, act, showArchived, openModels, rpc, report, refetch }: { s: FactoryState; now: number; act: Actions; showArchived: boolean; openModels: (t: Target) => void; rpc: ReturnType<typeof useRpc<typeof rpcContract>>; report: (e: unknown) => void; refetch: () => void }) {
+  const [panel, setPanel] = useState<string | null>(null);
+  return (
+    <div className="cos-board flex h-full min-h-0 snap-x snap-mandatory items-stretch gap-3 overflow-x-auto overflow-y-hidden p-2">
       <style>{BOARD_CSS}</style>
       {(showArchived ? [...COLUMNS, "Archived" as const] : COLUMNS).map((col) => {
         const items = s.tickets.filter((t) => t.state === col || (col === "Done" && t.state === "Dropped")); // Dropped shows greyed under Done
         const count = col === "Needs human" ? `${items.length}/${s.limits.needs}` : String(items.length);
+        const st = COL_STAGE[col];
+        const slim = items.length === 0 && col !== "Plan" && !st;
         return (
-          <section key={col} aria-label={col} style={accent(TONE[col])} className={cn("flex shrink-0 snap-start flex-col gap-2 rounded-lg bg-muted/40 p-2", items.length === 0 ? "w-11 min-w-11" : "w-[280px] min-w-[280px] flex-1")}>
-            <h2 className={cn("cos-glow flex items-center px-1 text-[11px] font-bold uppercase tracking-wider", items.length === 0 ? "flex-col gap-2" : "justify-between")} style={{ color: "var(--cos-ac)" }}>
-              <span className={items.length === 0 ? "[writing-mode:vertical-rl]" : undefined}>{col}</span>
-              <span className="rounded-full bg-muted px-1.5 text-muted-foreground">{count}</span>
-            </h2>
-            {COL_STAGE[col] && items.length > 0 ? (
-              <div className="flex items-center gap-1 px-1 text-[11px] text-muted-foreground">
-                <span className="rounded border border-border px-1.5 py-0.5 text-foreground">{chip(s.models.column[COL_STAGE[col]!])}</span>
-                <button type="button" aria-label={`${col} model and effort`} className="ml-auto rounded p-1 hover:bg-state-hover" onClick={() => openModels({ kind: "column", stages: [COL_STAGE[col]!], title: col })}>
+          <section key={col} aria-label={col} style={colAccent(col)} className={cn("fx-col relative flex min-h-0 shrink-0 snap-start flex-col gap-2 border border-border bg-background/60 p-2", slim ? "w-11 min-w-11" : "w-[280px] min-w-[280px] flex-1", col === "Plan" && "border-dashed")}>
+            <Corners />
+            <h2 className={cn("flex shrink-0 items-center gap-2 px-1", slim && "flex-col")} style={{ color: "var(--cos-ac)" }}>
+              <span className={cn("fx-label", slim && "[writing-mode:vertical-rl]")}>{col}</span>
+              <span className="fx-count">{count}</span>
+              {st ? (
+                <button type="button" aria-label={`${col} column settings`} aria-expanded={panel === col} className="ml-auto p-1 text-muted-foreground hover:text-foreground" onClick={() => setPanel(panel === col ? null : col)}>
                   <Icon name="SlidersHorizontal" className="size-3.5" />
                 </button>
+              ) : null}
+            </h2>
+            {!slim ? (
+              <div className="flex shrink-0 flex-wrap items-center gap-1 px-1 text-[11px] text-muted-foreground">
+                {st ? <span className="fx-tag text-foreground">{chip(s.models.column[st])}</span> : col === "Ready" ? <span>Click a card to set per-stage models</span> : null}
+                {col === "Plan" ? <span className="border border-dashed px-1.5 text-[10px] uppercase" style={{ color: "var(--cos-ac)", borderColor: "var(--cos-ac)" }}>Outside pool</span> : null}
               </div>
             ) : null}
-            {items.map((t) => <TicketCard key={t.id} t={t} s={s} now={now} act={act} openModels={openModels} />)}
+            {st && panel === col ? <ColumnPanel s={s} stage={st} rpc={rpc} report={report} refetch={refetch} /> : null}
+            <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto overflow-x-hidden p-2">
+              {items.map((t) => <TicketCard key={t.id} t={t} s={s} now={now} act={act} openModels={openModels} />)}
+            </div>
           </section>
         );
       })}
@@ -502,7 +555,7 @@ function FloorView({ s, now }: { s: FactoryState; now: number }) {
                       </span>
                       <span className={`fv-${v}`}><Sprite state={v} /></span>
                       <span className="mt-0.5 font-mono text-[10px] font-semibold">{t.id}</span>
-                      <span className="text-[9px] text-muted-foreground">{v}</span>
+                      <span className="text-[9px] text-muted-foreground">{v} {ago(now - t.claim!.since)}</span>
                     </button>
                   );
                 })}
@@ -525,7 +578,7 @@ type Actions = { archive: (id: string, archived: boolean) => void; edit: (id: st
 function FactoryPage() {
   const { rpc, data, error, report, refetch } = useFactory();
   const compact = useIsCompactViewport();
-  const [tab, setTab] = useState<"board" | "floor">("board");
+  const [tab, setTab] = useState<"board" | "floor" | "both">("both");
   const [chatId, setChatId] = useState<string | null>(null);
   const [showArchived, setShowArchived] = useState(false);
   const [models, setModels] = useState<Target | null>(null);
@@ -543,11 +596,12 @@ function FactoryPage() {
     mark: (id, index) => void rpc.call("mark", { id, index }).then(refetch, report),
   };
   return (
-    <div className="h-full min-h-0 flex-1 overflow-y-auto">
-      <div className="mx-auto box-border w-full max-w-[1800px] px-4 pb-4 pt-3 md:px-5 md:pt-4">
-        <div className="flex flex-wrap items-center gap-2">
+    <div className="fx h-full min-h-0 flex-1 overflow-hidden">
+      <style>{FX_CSS}</style>
+      <div className="mx-auto box-border flex h-full min-h-0 w-full max-w-[1800px] flex-col px-3 pb-2 pt-3 md:px-5 md:pt-4">
+        <div className="flex shrink-0 flex-wrap items-center gap-2">
           <div className="flex rounded-md border border-border p-0.5">
-            {(["board", "floor"] as const).map((k) => (
+            {(["board", "floor", "both"] as const).map((k) => (
               <button key={k} type="button" onClick={() => setTab(k)} className={cn("rounded px-3 py-1 text-sm capitalize", tab === k ? "bg-secondary font-medium" : "text-muted-foreground")}>
                 {k}
               </button>
@@ -574,17 +628,18 @@ function FactoryPage() {
           </Button>
         </div>
         {error === null ? null : <p role="alert" className="mt-3 whitespace-pre-wrap text-sm text-destructive"><CopyText text={error} /></p>}
-        <div className="mt-3">
+        <div className="mt-3 flex min-h-0 flex-1 flex-col">
           {data === null ? (
             <p className="rounded-lg border border-dashed border-border px-4 py-6 text-center text-sm text-muted-foreground">Loading…</p>
           ) : data.tickets.length === 0 ? (
             <p className="rounded-lg border border-dashed border-border px-4 py-6 text-center text-sm text-muted-foreground">
               No tickets. Ask the Foreman, or run <code>bb factory add "Title" --repo &lt;path&gt;</code>.
             </p>
-          ) : tab === "board" ? (
-            <BoardView s={data} now={now} act={act} showArchived={showArchived} openModels={setModels} />
           ) : (
-            <FloorView s={data} now={now} />
+            <>
+              {tab !== "floor" ? <div className={cn("min-h-0", tab === "both" ? "flex-[3]" : "flex-1")}><BoardView s={data} now={now} act={act} showArchived={showArchived} openModels={setModels} rpc={rpc} report={report} refetch={refetch} /></div> : null}
+              {tab !== "board" ? <div className={cn("min-h-0 overflow-y-auto", tab === "both" ? "mt-3 flex-[2]" : "flex-1")}><FloorView s={data} now={now} /></div> : null}
+            </>
           )}
         </div>
         {data !== null && data.tickets.length > 0 ? <ReposStrip s={data} open={setModels} /> : null}
