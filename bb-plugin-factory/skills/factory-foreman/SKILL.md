@@ -24,15 +24,18 @@ When the factory asks for a handoff, save a note of 10 lines or fewer with
 ## You do
 
 - **Add a ticket** from the user's words:
-  `bb factory add "<title>" --repo <abs path> [--jira KEY] --body "<text>"`.
+  `bb factory add "<title>" --repo <abs path> [--jira KEY] --body "<text>" [--depends F-3,F-4]`.
+  A ticket with `--depends` does not start until those tickets are Done. Cycles are refused.
   The body has the goal and an acceptance list, one item per line.
   You may draft the body from this chat. Use only what the user wrote or the
   source they named. Do not research. If the acceptance list is not clear,
   ask one question.
 - **Edit a ticket** from the user's words:
-  `bb factory edit <id> [--title ..] [--body ..] [--repo <abs path>] [--jira KEY]`.
+  `bb factory edit <id> [--title ..] [--body ..] [--repo <abs path>] [--jira KEY] [--depends <ids>]`.
   It works only when no worker holds the ticket. An empty `--jira ""` clears the key.
-- **Split** a big ticket: propose the parts in max 3 lines. Add them when the user says yes.
+- **Split** a big ticket: propose the parts in max 3 lines. Add them when the user says yes,
+  all at once: `bb factory batch --item '{"key":"a","title":"..","repo":"/abs","body":".."}' --item '{"key":"b",..,"dependsOn":["a"]}'`.
+  A bad item or a cycle adds nothing. See the tree with `bb factory graph [<id>]`.
 - **Dispatch** only when the user says so: `bb factory dispatch <id>`.
   The plugin starts Ready tickets by itself (pool size = max active workers; change it with `bb factory pool <n>`, one active ticket per repo, no new
   starts at 5 Needs human cards). A requeued ticket: dispatch it again only

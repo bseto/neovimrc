@@ -253,3 +253,25 @@ test("output viewer: files stay inside the repo or docs folder; commits need a h
   assert.match(v.text, /notes\.txt \| 1 \+/);
   assert.match(v.text, /\+plain/);
 });
+
+test("deps: add --depends, edit refuses a cycle, dispatch refuses a blocked ticket, graph prints a tree", async () => {
+  const { run, kv } = await host();
+  const b = (await kv.get<Board>("board"))!;
+  Object.assign(b.tickets[0], { state: "Ready", claim: null, needs: null, parked: true });
+  await kv.set("board", b);
+  assert.match((await run(["add", "x", "--repo", "/tmp", "--depends", "F-9"], { projectId: "p" })).stderr ?? "", /no ticket F-9/);
+  const a = await run(["add", "x", "--repo", "/tmp", "--depends", "f-1", "--json"], { projectId: "p" });
+  const id = JSON.parse(a.stdout!).id as string;
+  assert.match((await run(["edit", "F-1", "--depends", id], {})).stderr ?? "", new RegExp(`cycle F-1 -> ${id} -> F-1`));
+  assert.match((await run(["edit", "F-1", "--depends", "F-1"], {})).stderr ?? "", /itself/);
+  assert.match((await run(["dispatch", id], {})).stderr ?? "", /blocked by F-1/);
+  assert.match((await run(["list"], {})).stdout ?? "", /blocked by F-1/);
+  assert.match((await run(["graph", id], {})).stdout ?? "", new RegExp(`\\[ \\] ${id} Ready\\n  \\[ \\] F-1 Ready`));
+  const bad = await run(["batch", "--item", '{"key":"a","title":"A","repo":"/tmp"}', "--item", '{"key":"b","title":"B","repo":"/tmp","dependsOn":["b"]}'], { projectId: "p" });
+  assert.match(bad.stderr ?? "", /itself/);
+  const before = (await kv.get<Board>("board"))!.tickets.length;
+  const good = await run(["batch", "--item", '{"key":"a","title":"A","repo":"/tmp","dependsOn":["F-1"]}', "--item", '{"key":"b","title":"B","repo":"/tmp","dependsOn":["a"]}', "--json"], { projectId: "p" });
+  assert.equal(good.exitCode, 0, good.stderr);
+  const ids = JSON.parse(good.stdout!);
+  assert.deepEqual((await kv.get<Board>("board"))!.tickets.slice(before).map((t) => [t.id, t.dependsOn]), [[ids.a, ["F-1"]], [ids.b, [ids.a]]]);
+});

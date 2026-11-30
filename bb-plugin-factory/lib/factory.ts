@@ -2,6 +2,7 @@
 import { realpath } from "node:fs/promises";
 import { basename, sep } from "node:path";
 import { archivedFrom } from "./stamp.ts";
+import { blockedBy, checkDeps, parseDeps } from "./deps.ts";
 
 // Dropped is terminal: never dispatched, not a board column. Archived is a Done or Dropped ticket hidden from the board; it can return to the state it came from.
 export const STATES = ["Plan", "Ready", "Build", "Verify", "Needs human", "Shipping", "Done", "Archived", "Dropped"] as const;
@@ -60,6 +61,8 @@ export type Ticket = {
   needsInRow?: number;
   /** Not auto-dispatched until a human starts it on the board. */
   parked?: boolean;
+  /** Ticket ids that must be Done before this one starts. No cycles (checked on add and edit). */
+  dependsOn?: string[];
   /** Plan ticket: the proposed breakdown, added as Ready tickets when the human approves. */
   plan?: PlanItem[];
   handoff: string;
@@ -343,9 +346,10 @@ export function nextDispatches(b: Board, pool = DEFAULT_POOL): string[] {
   const room = Math.max(0, pool - active);
   // One active code ticket per repo: workers share the repo's working tree. Other kinds do not lock it.
   const used = new Set(b.tickets.filter((t) => isCode(t) && (t.state === "Build" || t.state === "Verify" || (t.state === "Needs human" && t.claim !== null))).map((t) => t.repo));
-  const mid = free.filter((t) => (t.state === "Verify" || t.state === "Plan") && !held(t)).slice(0, room);
+  const go = (t: Ticket) => !held(t) && blockedBy(t, b.tickets).length === 0;
+  const mid = free.filter((t) => (t.state === "Verify" || t.state === "Plan") && go(t)).slice(0, room);
   const ready = free
-    .filter((t) => t.state === "Ready" && !held(t))
+    .filter((t) => t.state === "Ready" && go(t))
     .sort((x, y) => Number(y.rework) - Number(x.rework))
     .filter((t) => !isCode(t) || (!used.has(t.repo) && used.add(t.repo)))
     .slice(0, full ? 0 : room - mid.length);
@@ -453,4 +457,32 @@ export function addPlanTickets(b: Board, t: Ticket, now: number): string[] {
     b.tickets.push(n);
     return n.id;
   });
+}
+
+/** One item of a batch add. `key` is a local name other items use in dependsOn before ids exist; F-ids point at existing tickets. */
+export type BatchItem = { key: string; title: string; repo: string; kind?: Kind; body?: string; jira?: string | null; projectTag?: string; dependsOn?: string[] };
+
+/** Adds all items as Ready tickets, or none: any bad item or cycle throws before the board changes. Returns key -> id. */
+export function addBatch(b: Board, items: BatchItem[], projectId: string, now: number): Record<string, string> {
+  if (items.length === 0) throw new Error("Give at least one item.");
+  const ids: Record<string, string> = {};
+  items.forEach((x, i) => {
+    const key = x.key?.trim();
+    if (!key) throw new Error(`Item ${i + 1} needs a key.`);
+    if (key in ids) throw new Error(`Item ${i + 1}: key "${key}" is used twice.`);
+    if (!x.title?.trim()) throw new Error(`Item ${key} needs a title.`);
+    if (x.kind !== undefined && !KINDS.includes(x.kind)) throw new Error(`Item ${key}: kind must be one of ${KINDS.join(", ")}.`);
+    ids[key] = `F-${b.nextId + i}`;
+  });
+  const deps = (x: BatchItem) => parseDeps((x.dependsOn ?? []).map((d) => ids[d.trim()] ?? d));
+  checkDeps(b.tickets, new Map(items.map((x) => [ids[x.key.trim()], deps(x)])));
+  b.nextId += items.length;
+  for (const x of items) {
+    b.tickets.push({
+      id: ids[x.key.trim()], title: x.title.trim(), kind: x.kind ?? "code", body: x.body ?? "", jira: x.jira || null, repo: x.repo, ...(x.projectTag ? { projectTag: x.projectTag } : {}),
+      dependsOn: deps(x), projectId, state: "Ready", claim: null, builderThreadId: null, rework: false, attempts: 0, handoff: "", summary: null, evidence: [], needs: null, outputs: [],
+      log: [{ at: now, text: "added in a batch" }],
+    });
+  }
+  return ids;
 }

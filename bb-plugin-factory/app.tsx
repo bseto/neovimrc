@@ -8,6 +8,7 @@ import { Icon } from "@/components/ui/icon";
 import { Input } from "@/components/ui/input";
 import { cn } from "@/lib/utils";
 import { archivedFrom, artifactIndex, stampAt } from "./lib/stamp";
+import { blockedBy } from "./lib/deps";
 import { chip, EFFORTS, MODELS, modelLabel, projectKey, repoTagOf, resolve, STAGE_LABEL, STAGES } from "./lib/models";
 import type { Stage } from "./lib/models";
 import { useIsCompactViewport } from "@/components/ui/hooks/use-compact-viewport";
@@ -247,6 +248,7 @@ function TicketCard({ t, s, now, act, openModels }: { t: Ticket; s: FactoryState
         {t.state === "Done" && commitOf(t) ? <span className="fx-mono bg-secondary px-1.5 py-0.5" style={{ color: "var(--cos-ac)" }} title="Commit">{commitOf(t)}</span> : null}
         {Object.keys(t.models ?? {}).map((st) => <span key={st} className="border border-dashed px-1.5 py-0.5" style={{ color: "var(--cos-ac)", borderColor: "var(--cos-ac)" }}>Override: {STAGE_LABEL[st as Stage] ?? st}</span>)}
         {stage ? <span className="text-muted-foreground" title="Resolved: ticket > project > repo > column">{chip(resolve(s.models, t, stage))}</span> : null}
+        {(t.state === "Plan" || t.state === "Ready") && blockedBy(t, s.tickets).length ? <span className="border px-1.5 py-0.5" style={{ color: "var(--fx-needs)", borderColor: "var(--fx-needs)" }} title="Starts when these are Done">Blocked by {blockedBy(t, s.tickets).join(", ")}</span> : null}
       </div>
       {t.claim ? <div className="fx-bar" title={`${t.claim.station} station`}><i style={{ width: `${({ plan: 33, build: 66, verify: 100 } as const)[t.claim.station]}%` }} /></div> : null}
       {art >= 0 && (t.state === "Done" || t.state === "Archived") ? <OutputLink t={t} i={art} act={act} label="Open artifact" /> : null}
