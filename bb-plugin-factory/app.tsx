@@ -71,6 +71,8 @@ const BOARD_CSS = `
 @media (prefers-reduced-motion: reduce) {
   .cos-board .cos-card.cos-pulse { animation: none; box-shadow: 0 0 16px 2px color-mix(in srgb, var(--cos-ac) 60%, transparent); }
 }
+@keyframes cos-hl { 0%, 60% { box-shadow: 0 0 0 3px var(--cos-ac); } 100% { box-shadow: 0 0 0 3px transparent; } }
+.cos-board .cos-card.cos-hl { animation: cos-hl 2s ease-out forwards; }
 .dark .cos-board .cos-card { box-shadow: 0 0 14px -4px color-mix(in srgb, var(--cos-ac) 55%, transparent); }
 `;
 
@@ -208,6 +210,19 @@ function CopyText({ text }: { text: string }) {
   );
 }
 
+// Scroll to the blocking card, focus it and ring it for 2 s. Returns false when it is not on the board.
+function showCard(id: string): boolean {
+  const el = document.querySelector<HTMLElement>(`[data-ticket-id="${id}"]`);
+  if (!el) return false;
+  el.scrollIntoView({ behavior: "smooth", block: "center", inline: "center" });
+  el.focus({ preventScroll: true });
+  el.classList.remove("cos-hl");
+  void el.offsetWidth; // restart the animation on a repeat click
+  el.classList.add("cos-hl");
+  setTimeout(() => el.classList.remove("cos-hl"), 2000);
+  return true;
+}
+
 function TicketCard({ t, s, now, act, openModels }: { t: Ticket; s: FactoryState; now: number; act: Actions; openModels: (t: Target) => void }) {
   const stage = stageOf(t);
   const navigate = useBbNavigate();
@@ -217,11 +232,14 @@ function TicketCard({ t, s, now, act, openModels }: { t: Ticket; s: FactoryState
   const art = artifactIndex(t);
   const workers = [...new Set([t.builderThreadId, t.claim?.threadId, ...t.evidence.map((e) => e.threadId)])].filter((x): x is string => !!x && !x.startsWith("pending-"));
   const [editing, setEditing] = useState(false);
+  const [hint, setHint] = useState<string | null>(null);
   const canEdit = t.claim === null && (t.state === "Ready" || t.state === "Needs human" || (t.parked === true && t.state !== "Done" && t.state !== "Archived" && t.state !== "Dropped"));
   const canDispatch = (t.state === "Plan" || t.state === "Ready" || t.state === "Verify") && t.claim === null;
   const live = t.state === "Needs human" || ((t.state === "Build" || t.state === "Verify") && t.claim !== null);
   return (
     <div
+      data-ticket-id={t.id}
+      tabIndex={-1}
       className={cn("cos-card relative flex min-w-0 shrink-0 flex-col gap-2 border border-border bg-card text-xs hover:border-ring", t.state === "Done" && !open ? "p-2" : "p-3", live && "cos-pulse", t.state === "Dropped" && "opacity-50")}
     >
       <Corners />
@@ -248,7 +266,18 @@ function TicketCard({ t, s, now, act, openModels }: { t: Ticket; s: FactoryState
         {t.state === "Done" && commitOf(t) ? <span className="fx-mono bg-secondary px-1.5 py-0.5" style={{ color: "var(--cos-ac)" }} title="Commit">{commitOf(t)}</span> : null}
         {Object.keys(t.models ?? {}).map((st) => <span key={st} className="border border-dashed px-1.5 py-0.5" style={{ color: "var(--cos-ac)", borderColor: "var(--cos-ac)" }}>Override: {STAGE_LABEL[st as Stage] ?? st}</span>)}
         {stage ? <span className="text-muted-foreground" title="Resolved: ticket > project > repo > column">{chip(resolve(s.models, t, stage))}</span> : null}
-        {(t.state === "Plan" || t.state === "Ready") && blockedBy(t, s.tickets).length ? <span className="border px-1.5 py-0.5" style={{ color: "var(--fx-needs)", borderColor: "var(--fx-needs)" }} title="Starts when these are Done">Blocked by {blockedBy(t, s.tickets).join(", ")}</span> : null}
+        {(t.state === "Plan" || t.state === "Ready") && blockedBy(t, s.tickets).length ? (
+          <span className="border px-1.5 py-0.5" style={{ color: "var(--fx-needs)", borderColor: "var(--fx-needs)" }} title="Starts when these are Done">
+            Blocked by{" "}
+            {blockedBy(t, s.tickets).map((id, i) => (
+              <span key={id}>
+                {i ? ", " : null}
+                <button type="button" aria-label={`Show ${id}`} className="underline hover:no-underline" onClick={(e) => { e.stopPropagation(); setHint(showCard(id) ? null : `${id} is ${s.tickets.find((x) => x.id === id)?.state === "Archived" ? "archived" : "not on the board"}`); }}>{id}</button>
+              </span>
+            ))}
+          </span>
+        ) : null}
+        {hint ? <span className="text-muted-foreground" role="status">{hint}</span> : null}
       </div>
       {t.claim ? <div className="fx-bar" title={`${t.claim.station} station`}><i style={{ width: `${({ plan: 33, build: 66, verify: 100 } as const)[t.claim.station]}%` }} /></div> : null}
       {art >= 0 && (t.state === "Done" || t.state === "Archived") ? <OutputLink t={t} i={art} act={act} label="Open artifact" /> : null}
