@@ -467,8 +467,8 @@ function OutputViewer({ id, index, close }: { id: string; index: number; close: 
   useEffect(() => void rpc.call("output_view", { id, index }).then(setV, (e) => setErr(e instanceof Error ? e.message : String(e))), [rpc, id, index]);
   return (
     <>
-      <div className="fixed inset-0 z-40 bg-black/50" onClick={close} />
-      <aside role="dialog" aria-label="Output viewer" className="cos-board fixed inset-y-0 right-0 z-50 flex w-[720px] max-w-full flex-col border-l border-border bg-background shadow-xl">
+      <div className="absolute inset-0 z-40 bg-black/50" onClick={close} />
+      <aside role="dialog" aria-label="Output viewer" className="cos-board absolute inset-y-0 right-0 z-50 flex w-[720px] max-w-full flex-col border-l border-border bg-background shadow-xl">
         <div className="flex items-start gap-2 border-b border-border px-4 py-3">
           <div className="min-w-0">
             <div className="cos-sec">{id} output</div>
@@ -498,8 +498,8 @@ function SettingsDrawer({ s, target, rpc, report, refetch, close }: { s: Factory
   const set = (stage: Stage, field: "model" | "effort", value: string) => void rpc.call("set_model", { scope, key, stage, field, value: value === "" ? null : value }).then(refetch, report);
   return (
     <>
-      <div className="fixed inset-0 z-40 bg-black/50" onClick={close} />
-      <aside role="dialog" aria-label="Model and effort" className="cos-board fixed inset-y-0 right-0 z-50 flex w-[420px] max-w-full flex-col border-l border-border bg-background shadow-xl">
+      <div className="absolute inset-0 z-40 bg-black/50" onClick={close} />
+      <aside role="dialog" aria-label="Model and effort" className="cos-board absolute inset-y-0 right-0 z-50 flex w-[420px] max-w-full flex-col border-l border-border bg-background shadow-xl">
         <div className="flex items-start gap-2 border-b border-border px-4 py-3">
           <div className="min-w-0">
             <div className="cos-sec">{scope === "column" ? "Column defaults" : `${scope} defaults`}</div>
@@ -1011,9 +1011,9 @@ function TicketWindow({ s, id, act, rpc, report, refetch, compact, open, items, 
   const sec = "fx-label text-[12px] text-foreground";
   return (
     <>
-      <div className="fixed inset-0 z-40 bg-black/60" onClick={close} />
+      <div className="absolute inset-0 z-40 bg-black/60" onClick={close} />
       <div role="dialog" aria-modal="true" aria-label={`${t.id} ${t.title}`} style={colAccent(col)}
-        className={cn("cos-board fixed z-50 flex flex-col border border-border bg-card text-sm shadow-2xl", compact ? "inset-x-0 bottom-0 top-12" : "left-1/2 top-1/2 h-[min(800px,calc(100vh-48px))] w-[min(1180px,calc(100vw-48px))] -translate-x-1/2 -translate-y-1/2")}>
+        className={cn("cos-board absolute z-50 flex flex-col border border-border bg-card text-sm shadow-2xl", compact ? "inset-x-0 bottom-0 top-12" : "left-1/2 top-1/2 h-[min(800px,calc(100%-48px))] w-[min(1180px,calc(100%-48px))] -translate-x-1/2 -translate-y-1/2")}>
         {compact ? null : <Corners />}
         <header className="flex shrink-0 items-start gap-3 border-b border-border px-4 pb-3 pt-4 md:px-5">
           <div className="flex min-w-0 flex-1 flex-col gap-2">
@@ -1238,9 +1238,9 @@ function ItemsPage({ s, id, act, rpc, report, refetch, compact, open, close }: {
   const sec = "fx-label text-[12px] text-foreground";
   return (
     <>
-      <div className="fixed inset-0 z-40 bg-black/60" onClick={close} />
+      <div className="absolute inset-0 z-40 bg-black/60" onClick={close} />
       <div role="dialog" aria-modal="true" aria-label={`${plan.id} items`} style={colAccent("Plan")}
-        className={cn("cos-board fixed z-50 flex flex-col border border-border bg-card text-sm shadow-2xl", compact ? "inset-x-0 bottom-0 top-12" : "left-1/2 top-1/2 h-[min(860px,calc(100vh-48px))] w-[min(1280px,calc(100vw-48px))] -translate-x-1/2 -translate-y-1/2")}>
+        className={cn("cos-board absolute z-50 flex flex-col border border-border bg-card text-sm shadow-2xl", compact ? "inset-x-0 bottom-0 top-12" : "left-1/2 top-1/2 h-[min(860px,calc(100%-48px))] w-[min(1280px,calc(100%-48px))] -translate-x-1/2 -translate-y-1/2")}>
         {compact ? null : <Corners />}
         <header className="flex shrink-0 items-start gap-3 border-b border-border px-4 pb-3 pt-4 md:px-5">
           <div className="flex min-w-0 flex-1 flex-col gap-1">
@@ -1299,6 +1299,16 @@ type Actions = { archive: (id: string, archived: boolean) => void; edit: (id: st
 function FactoryPage() {
   const { rpc, data, error, report, refetch } = useFactory();
   const compact = useIsCompactViewport();
+  // Overlays sit in the factory pane, so a narrow split pane gets the compact window too.
+  const [pane, setPane] = useState<HTMLDivElement | null>(null);
+  const [paneNarrow, setPaneNarrow] = useState(false);
+  useEffect(() => {
+    if (pane === null) return;
+    const ro = new ResizeObserver(([e]) => setPaneNarrow(e.contentRect.width < 768));
+    ro.observe(pane);
+    return () => ro.disconnect();
+  }, [pane]);
+  const paneCompact = compact || paneNarrow;
   const [tab, setTab] = useState<"board" | "floor" | "both">("both");
   const [chatId, setChatId] = useState<string | null>(null);
   const [showArchived, setShowArchived] = useState(false);
@@ -1323,7 +1333,7 @@ function FactoryPage() {
     view: (id, index) => setView({ id, index }),
   };
   return (
-    <div className="fx h-full min-h-0 flex-1 overflow-hidden">
+    <div ref={setPane} className="fx relative h-full min-h-0 flex-1 overflow-hidden">
       <style>{FX_CSS}</style>
       <div className="mx-auto box-border flex h-full min-h-0 w-full max-w-[1800px] flex-col px-3 pb-2 pt-3 md:px-5 md:pt-4">
         <div className="flex shrink-0 flex-wrap items-center gap-2">
@@ -1371,8 +1381,8 @@ function FactoryPage() {
         {data !== null && data.tickets.length > 0 ? <ReposStrip s={data} open={setModels} /> : null}
       </div>
       {models !== null && data !== null ? <SettingsDrawer s={data} target={models} rpc={rpc} report={report} refetch={refetch} close={() => setModels(null)} /> : null}
-      {ticketId !== null && data !== null ? <TicketWindow s={data} id={ticketId} act={act} rpc={rpc} report={report} refetch={refetch} compact={compact} open={setTicketId} items={(id) => { setTicketId(null); setItemsId(id); }} close={() => setTicketId(null)} /> : null}
-      {itemsId !== null && data !== null ? <ItemsPage s={data} id={itemsId} act={act} rpc={rpc} report={report} refetch={refetch} compact={compact} open={(id) => { setItemsId(null); setTicketId(id); }} close={() => setItemsId(null)} /> : null}
+      {ticketId !== null && data !== null ? <TicketWindow s={data} id={ticketId} act={act} rpc={rpc} report={report} refetch={refetch} compact={paneCompact} open={setTicketId} items={(id) => { setTicketId(null); setItemsId(id); }} close={() => setTicketId(null)} /> : null}
+      {itemsId !== null && data !== null ? <ItemsPage s={data} id={itemsId} act={act} rpc={rpc} report={report} refetch={refetch} compact={paneCompact} open={(id) => { setItemsId(null); setTicketId(id); }} close={() => setItemsId(null)} /> : null}
       {view === null ? null : <OutputViewer key={`${view.id}/${view.index}`} {...view} close={() => setView(null)} />}
       {chatId === null ? null : <ForemanChat threadId={chatId} compact={compact} close={() => setChatId(null)} />}
     </div>
