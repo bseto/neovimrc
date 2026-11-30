@@ -8,7 +8,7 @@ import { basename, dirname, isAbsolute, join } from "node:path";
 import { defineRpcContract, type BbPluginApi, type ExperimentalPluginRpcHandlerContext } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import {
-  ACTIONS, activeCount, addBatch, DEFAULT_CHECK, isCode, MASKED, addOutput, addPlanTickets, docsProject, applyStall, archiveDue, NUDGE_GRACE_MS, type Probe, stallAction, stallDue, claim, decide, held, heartbeat, insideRoot, isFinal, makeSummary, markOutput, MOVE_TO, moveTicket, prioritize, DEFAULT_POOL, NEEDS_LIMIT, nextDispatches, plannersDue, planOf, plannerBrief, PLAN_NOTE_LINES, isPlanner, settlePlans, OUTPUT_KINDS, proposePlan, askPlanner, answerWorker, setDrafts, editDraft, markReady, raiseNeeds, workerNeeds, REASONS, reject, setArchived,
+  ACTIONS, activeCount, addBatch, DEFAULT_CHECK, isCode, MASKED, addOutput, addPlanTickets, docsProject, applyStall, archiveDue, NUDGE_GRACE_MS, type Probe, stallAction, stallDue, claim, decide, held, heartbeat, insideRoot, isFinal, makeSummary, markOutput, MOVE_TO, moveTicket, prioritize, startNow, DEFAULT_POOL, NEEDS_LIMIT, nextDispatches, plannersDue, planOf, plannerBrief, PLAN_NOTE_LINES, isPlanner, settlePlans, OUTPUT_KINDS, proposePlan, askPlanner, answerWorker, setDrafts, editDraft, markReady, raiseNeeds, workerNeeds, REASONS, reject, setArchived,
   KINDS, serialStore, settle, STATES, startState, stationFor, submit, waitsOn,
   type Action, type BatchItem, type Board, type Evidence, type Kind, type Option, type Output, type Reason, type State, type Ticket,
 } from "./lib/factory.ts";
@@ -42,6 +42,8 @@ export const rpcContract = defineRpcContract({
   move: { input: z.object({ id: z.string(), to: z.enum(MOVE_TO) }), output: z.object({ state: z.string() }) },
   /** before: a Ready F-id, or null for first. */
   priority: { input: z.object({ id: z.string(), before: z.string().nullable() }), output: z.object({ ok: z.boolean() }) },
+  /** Human only: a Ready ticket goes first and is unparked, so the next free slot takes it. Refused while blocked. */
+  start_now: { input: z.object({ id: z.string() }), output: z.object({ ok: z.boolean() }) },
   handoff: { input: z.null(), output: z.object({ threadId: z.string() }) },
   reload: { input: z.null(), output: z.object({ ok: z.boolean() }) },
   mark: { input: z.object({ id: z.string(), index: z.number().int().min(0) }), output: z.object({ state: z.string() }) },
@@ -809,6 +811,11 @@ export default async function plugin(bb: BbPluginApi) {
     archive: async ({ id, archived }, ctx) => ({ state: await archiveBy(id, archived, await actor(ctx, "archive")) }),
     mark: async ({ id, index }, ctx) => ({ state: await markBy(id, index, await actor(ctx, "mark")) }),
     move: async ({ id, to }, ctx) => ({ state: await moveBy(id, to, await actor(ctx, "move")) }),
+    start_now: async ({ id }, ctx) => {
+      const by = await actor(ctx, "start a ticket now");
+      await store.write((b) => startNow(b, id, Date.now(), by)); // onChange pumps: the next free slot takes it
+      return { ok: true };
+    },
     priority: async ({ id, before }, ctx) => (await priorityBy(id, before, await actor(ctx, "set priority")), { ok: true }),
     edit: async ({ id, ...f }, ctx) => ({ state: (await editTicket(id, f, await actor(ctx, "edit"))).state }),
     edit_draft: async ({ id, key, ...f }, ctx) => {

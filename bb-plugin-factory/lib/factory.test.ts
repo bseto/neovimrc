@@ -4,7 +4,7 @@ import { mkdtemp, mkdir, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { artifactIndex, stampAt, toDo } from "./stamp.ts";
-import { activeCount, addBatch, addOutput, addPlanTickets, ticketKey, TICKET_MAX_BYTES, MASKED, applyStall, archiveDue, proposePlan, askPlanner, answerWorker, setDrafts, editDraft, markReady, missingHeadings, startState, claim, decide, DROP, insideRoot, makeSummary, markOutput, moveTicket, nextDispatches, plannersDue, planOf, plannerBrief, settlePlans, prioritize, raiseNeeds, workerNeeds, reject, serialStore, setArchived, settle, stallAction, stallDue, heartbeat, NUDGE_GRACE_MS, submit, waitsOn, type Board, type Ticket } from "./factory.ts";
+import { activeCount, addBatch, addOutput, addPlanTickets, ticketKey, TICKET_MAX_BYTES, MASKED, applyStall, archiveDue, proposePlan, askPlanner, answerWorker, setDrafts, editDraft, markReady, missingHeadings, startNow, acceptanceOf, startState, claim, decide, DROP, insideRoot, makeSummary, markOutput, moveTicket, nextDispatches, plannersDue, planOf, plannerBrief, settlePlans, prioritize, raiseNeeds, workerNeeds, reject, serialStore, setArchived, settle, stallAction, stallDue, heartbeat, NUDGE_GRACE_MS, submit, waitsOn, type Board, type Ticket } from "./factory.ts";
 
 const ticket = (): Ticket => ({
   id: "F-1", title: "t", body: "", jira: null, repo: "/r", projectId: "p", state: "Ready", claim: null,
@@ -461,6 +461,7 @@ test("plan: propose raises one card; approve adds Ready tickets; bad items are r
   assert.equal(b.tickets[1].repo, "/r/a");
   assert.equal(b.tickets[1].kind, "code");
   assert.match(b.tickets[1].body, /tests pass/);
+  assert.deepEqual([b.tickets[1].acceptance, b.tickets[1].planId], [["tests pass"], t.id]);
 });
 
 test("plan: items carry key/dependsOn; approve adds them in one batch; unknown key and cycle refused at propose", () => {
@@ -654,6 +655,7 @@ test("draft: planner only; bad headings and cycles refused; edit re-checks; mark
   assert.equal(a.projectTag, "p1");
   assert.equal(a.body, body);
   assert.deepEqual(bb.dependsOn, ["F-10", "F-2"]);
+  assert.deepEqual([a.acceptance, a.planId], [["npm test passes."], "F-1"]);
   assert.throws(() => markReady(b, plan, 4, "board"), /at least one draft/);
 });
 
@@ -676,4 +678,26 @@ test("ask routes to the item's planner, else refuses toward needs; answer is pla
   assert.match(item.log.at(-1)!.text, /planner answered: a.ts/);
   item.state = "Needs human";
   assert.throws(() => answerWorker(b, "F-2", "pl", "a.ts", 4), /Needs human/);
+});
+
+test("move to front and start now: order, unpark, refused while blocked", () => {
+  const b: Board = { nextId: 5, tickets: ["F-1", "F-2", "F-3", "F-4"].map((id) => ({ ...ticket(), id })) };
+  prioritize(b, "F-3", null, 1, "board"); // Move to front
+  assert.deepEqual(b.tickets.map((t) => t.id), ["F-3", "F-1", "F-2", "F-4"]);
+  b.tickets[2].parked = true;
+  startNow(b, "f-2", 2, "board");
+  assert.deepEqual(b.tickets.map((t) => t.id), ["F-2", "F-3", "F-1", "F-4"]);
+  assert.deepEqual([b.tickets[0].parked, b.tickets[0].log.at(-1)!.text], [false, "start now by board"]);
+  assert.deepEqual(nextDispatches(b, 1), ["F-2"]);
+  b.tickets[3].dependsOn = ["F-1"];
+  assert.throws(() => startNow(b, "F-4", 3, "board"), /Blocked by F-1/);
+  assert.equal(b.tickets[3].id, "F-4"); // order unchanged
+  b.tickets[2].state = "Build";
+  assert.throws(() => startNow(b, "F-1", 3, "board"), /Ready tickets only/);
+});
+
+test("acceptanceOf: list lines under the Acceptance checks heading only", () => {
+  assert.deepEqual(acceptanceOf("## Goal\nx\n## Acceptance checks\n- [ ] A works\n2. B works\n\n## Files\n- a.ts"), ["A works", "B works"]);
+  assert.deepEqual(acceptanceOf("**Acceptance checks**\n* one\nOut of scope:\n- two"), ["one"]);
+  assert.deepEqual(acceptanceOf("no heading"), []);
 });

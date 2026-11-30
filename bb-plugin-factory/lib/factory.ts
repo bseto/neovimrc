@@ -65,6 +65,10 @@ export type Ticket = {
   dependsOn?: string[];
   /** Plan ticket: the proposed breakdown, added as Ready tickets when the human approves. */
   plan?: PlanItem[];
+  /** What Verify checks, one line each. Missing on old tickets: the window shows none. */
+  acceptance?: string[];
+  /** The Plan ticket that made this one. Old tickets have none; the board falls back to the plan's items. */
+  planId?: string;
   /** Plan ticket: its planner thread. It holds no claim and no pool slot; archived when the Plan ticket is Done. */
   plannerThreadId?: string | null;
   /** Plan ticket: the ids its approved plan added. All Done or Dropped -> the Plan ticket is Done. */
@@ -339,7 +343,7 @@ export function markReady(b: Board, plan: Ticket, now: number, by: string): stri
 }
 
 const draftBatch = (t: Ticket, drafts: Draft[]): BatchItem[] =>
-  drafts.map((d) => ({ key: d.key, title: d.title, repo: d.repo, kind: d.kind, jira: t.jira, dependsOn: d.dependsOn, body: d.body, ...(d.project ? { projectTag: d.project } : {}) }));
+  drafts.map((d) => ({ key: d.key, title: d.title, repo: d.repo, kind: d.kind, jira: t.jira, dependsOn: d.dependsOn, body: d.body, acceptance: acceptanceOf(d.body), planId: t.id, ...(d.project ? { projectTag: d.project } : {}) }));
 
 /** A human picks an option. Back to the paused state keeps the claim; anything else frees it. */
 export function decide(t: Ticket, index: number, now: number): Option {
@@ -409,6 +413,32 @@ export function moveTicket(t: Ticket, to: (typeof MOVE_TO)[number], now: number,
   t.summary = null;
   t.attempts = 0;
   if (to !== "Dropped") t.parked = false; // a human put it there to start
+}
+
+/** Human Start now: the ticket goes first in the Ready queue and is unparked, so the next free slot takes it. Refused while blocked. */
+export function startNow(b: Board, id: string, now: number, by: string): void {
+  const t = b.tickets.find((x) => x.id === id.toUpperCase());
+  if (t === undefined) throw new Error(`No ticket ${id}.`);
+  const blocked = t.state === "Ready" ? blockedBy(t, b.tickets) : [];
+  if (blocked.length) throw new Error(`Blocked by ${blocked.join(", ")}. ${t.id} starts when they are Done.`);
+  prioritize(b, t.id, null, now, by);
+  t.parked = false;
+  t.needsInRow = 0;
+  note(t, now, `start now by ${by}`);
+}
+
+/** The lines under a plan text's "Acceptance checks" heading, without list marks; stops at the next heading. */
+export function acceptanceOf(body: string): string[] {
+  const lines = body.split("\n");
+  const i = lines.findIndex((l) => /^\s*(#+\s*)?(\*\*)?Acceptance checks\b/i.test(l));
+  if (i < 0) return [];
+  const out: string[] = [];
+  for (const l of lines.slice(i + 1)) {
+    if (/^\s*(#+\s|\*\*\w)|^\s*\w[\w ]*:\s*$/.test(l)) break;
+    const x = l.replace(/^\s*([-*•]|\d+[.)])\s*(\[[ x]\]\s*)?/i, "").trim();
+    if (x) out.push(x);
+  }
+  return out;
 }
 
 /** Changes the start order of Ready tickets: nextDispatches takes them in board order. `before` null puts it first. */
@@ -673,7 +703,7 @@ export function serialStore(kv: { get<T>(k: string): Promise<T | undefined>; set
 
 /** Plan items as batch items. An item without a key gets its 1-based number as key. */
 const planBatch = (t: Ticket, items: PlanItem[]): BatchItem[] =>
-  items.map((x, i) => ({ key: x.key ?? `${i + 1}`, title: x.title, repo: x.repo, kind: x.kind, jira: t.jira, dependsOn: x.dependsOn, body: `Kind: ${x.kind}\nPlanned from ${t.jira ?? t.id}.\n\nAcceptance: ${x.acceptance}` }));
+  items.map((x, i) => ({ key: x.key ?? `${i + 1}`, title: x.title, repo: x.repo, kind: x.kind, jira: t.jira, dependsOn: x.dependsOn, acceptance: [x.acceptance], planId: t.id, body: `Kind: ${x.kind}\nPlanned from ${t.jira ?? t.id}.\n\nAcceptance: ${x.acceptance}` }));
 
 /** Approved plan: all items and their dependsOn become Ready tickets in one addBatch. With a planner the Plan ticket stays in Plan and tracks them; else it is Done (decide moved it). */
 export function addPlanTickets(b: Board, t: Ticket, now: number): string[] {
@@ -686,7 +716,7 @@ export function addPlanTickets(b: Board, t: Ticket, now: number): string[] {
 }
 
 /** One item of a batch add. `key` is a local name other items use in dependsOn before ids exist; F-ids point at existing tickets. */
-export type BatchItem = { key: string; title: string; repo: string; kind?: Kind; body?: string; jira?: string | null; projectTag?: string; dependsOn?: string[] };
+export type BatchItem = { key: string; title: string; repo: string; kind?: Kind; body?: string; jira?: string | null; projectTag?: string; dependsOn?: string[]; acceptance?: string[]; planId?: string };
 
 /** Adds all items as Ready tickets, or none: any bad item or cycle throws before the board changes. Returns key -> id. */
 export function addBatch(b: Board, items: BatchItem[], projectId: string, now: number): Record<string, string> {
@@ -706,6 +736,7 @@ export function addBatch(b: Board, items: BatchItem[], projectId: string, now: n
   for (const x of items) {
     b.tickets.push({
       id: ids[x.key.trim()], title: x.title.trim(), kind: x.kind ?? "code", body: x.body ?? "", jira: x.jira || null, repo: x.repo, ...(x.projectTag ? { projectTag: x.projectTag } : {}),
+      ...(x.acceptance?.length ? { acceptance: x.acceptance } : {}), ...(x.planId ? { planId: x.planId } : {}),
       dependsOn: deps(x), projectId, state: startState(x.kind), claim: null, builderThreadId: null, rework: false, attempts: 0, handoff: "", summary: null, evidence: [], needs: null, outputs: [],
       log: [{ at: now, text: "added in a batch" }],
     });

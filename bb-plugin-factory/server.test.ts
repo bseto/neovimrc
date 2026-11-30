@@ -567,3 +567,16 @@ test("ask and answer CLI: the question reaches the planner, the answer reaches t
   assert.equal(e.exitCode, 0, e.stderr);
   assert.match((await run(["answer", "F-2", "--text", "yes"], { threadId: "pl" })).stderr ?? "", /Needs human/);
 });
+
+test("start_now: board RPC only (plugins refused); refused while blocked", async () => {
+  const { harness, kv } = await host();
+  const b = await readBoard(kv);
+  const mk = (id: string, dependsOn?: string[]): Ticket => ({ ...b.tickets[0], id, state: "Ready", claim: null, needs: null, parked: true, log: [], ...(dependsOn ? { dependsOn } : {}) });
+  await kv.set("board", { nextId: 4, tickets: [b.tickets[0], mk("F-2", ["F-1"]), mk("F-3")] } satisfies Board);
+  await assert.rejects(harness.behavior.callRpc("start_now", { id: "F-3" }, { experimental_caller: { kind: "plugin", pluginId: "x" } }), /board/);
+  await assert.rejects(harness.behavior.callRpc("start_now", { id: "F-2" }), /Blocked by F-1/);
+  assert.deepEqual(await harness.behavior.callRpc("start_now", { id: "F-3" }), { ok: true });
+  const after = await readBoard(kv);
+  assert.equal(after.tickets[0].id, "F-3");
+  assert.equal(after.tickets[0].log.find((l) => l.text === "start now by board")?.text, "start now by board");
+});

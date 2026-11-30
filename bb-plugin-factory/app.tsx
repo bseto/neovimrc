@@ -18,7 +18,7 @@ import { useIsCompactViewport } from "@/components/ui/hooks/use-compact-viewport
 const COL_STAGE: Partial<Record<string, Stage>> = { Plan: "plan", Build: "build", Verify: "verify", Shipping: "ship" };
 const COL_VAR: Record<string, string> = { Plan: "plan", Ready: "ready", Build: "build", Verify: "verify", "Needs human": "needs", Shipping: "ship", Done: "done", Archived: "ready" };
 const Corners = () => <>{["tl", "tr", "bl", "br"].map((c) => <i key={c} className={`fx-c ${c}`} aria-hidden />)}</>;
-const HINT: Record<string, string> = { Ready: "Click a card to set per-stage models", "Needs human": "Agent holds its slot until you answer", Done: "Newest first", Archived: "Hidden from the board" };
+const HINT: Record<string, string> = { Ready: "Click a card to open it", "Needs human": "Agent holds its slot until you answer", Done: "Newest first", Archived: "Hidden from the board" };
 const COLUMNS = ["Plan", "Ready", "Build", "Verify", "Needs human", "Shipping", "Done"] as const;
 
 function useFactory() {
@@ -225,7 +225,7 @@ function showCard(id: string): boolean {
   return true;
 }
 
-function TicketCard({ t, s, now, act, openModels }: { t: Ticket; s: FactoryState; now: number; act: Actions; openModels: (t: Target) => void }) {
+function TicketCard({ t, s, now, act, openTicket }: { t: Ticket; s: FactoryState; now: number; act: Actions; openTicket: (id: string) => void }) {
   const stage = stageOf(t);
   const navigate = useBbNavigate();
   const [open, setOpen] = useState(t.state === "Needs human");
@@ -245,7 +245,7 @@ function TicketCard({ t, s, now, act, openModels }: { t: Ticket; s: FactoryState
       className={cn("cos-card relative flex min-w-0 shrink-0 flex-col gap-2 border border-border bg-card text-xs hover:border-ring", t.state === "Done" && !open ? "p-2" : "p-3", live && "cos-pulse", t.state === "Dropped" && "opacity-50")}
     >
       <Corners />
-      <button type="button" aria-expanded={open} onClick={() => { setOpen(!open); if (t.state === "Ready") openModels({ kind: "ticket", id: t.id }); }} className="flex min-w-0 flex-col gap-1 text-left">
+      <button type="button" aria-haspopup="dialog" onClick={() => openTicket(t.id)} className="flex min-w-0 flex-col gap-1 text-left">
         <span className="flex w-full min-w-0 items-center gap-1.5">
           <span className="fx-mono shrink-0 text-[11px] text-muted-foreground">{t.id}</span>
           <span className="fx-tag shrink-0">{t.kind ?? "code"}</span>
@@ -281,6 +281,7 @@ function TicketCard({ t, s, now, act, openModels }: { t: Ticket; s: FactoryState
           </span>
         ) : null}
         {hint ? <span className="text-muted-foreground" role="status">{hint}</span> : null}
+        <button type="button" aria-expanded={open} aria-label={open ? "Hide card details" : "Show card details"} className="ml-auto px-1 text-muted-foreground hover:text-foreground" onClick={() => setOpen(!open)}>{open ? "▴" : "▾"}</button>
       </div>
       {t.claim ? <div className="fx-bar" title={`${t.claim.station} station`}><i style={{ width: `${({ plan: 33, build: 66, verify: 100 } as const)[t.claim.station]}%` }} /></div> : null}
       {art >= 0 && (t.state === "Done" || t.state === "Archived") ? <OutputLink t={t} i={art} act={act} label="Open artifact" /> : null}
@@ -365,11 +366,6 @@ function TicketCard({ t, s, now, act, openModels }: { t: Ticket; s: FactoryState
           ) : null}
           {editing && canEdit ? <EditForm t={t} act={act} done={() => setEditing(false)} /> : null}
           <div className="flex flex-wrap gap-1.5">
-            {t.state !== "Done" && t.state !== "Archived" && t.state !== "Dropped" ? (
-              <Button size="sm" variant="ghost" className="h-auto px-1 py-0.5 text-[11px]" onClick={() => openModels({ kind: "ticket", id: t.id })}>
-                <Icon name="SlidersHorizontal" className="size-3" /> Model
-              </Button>
-            ) : null}
             {canEdit && !editing ? (
               <Button size="sm" variant="ghost" className="h-auto px-1 py-0.5 text-[11px]" onClick={() => setEditing(true)}>
                 <Icon name="Pencil" className="size-3" /> Edit
@@ -546,7 +542,7 @@ function ColumnPanel({ s, stage, rpc, report, refetch }: { s: FactoryState; stag
 }
 
 // Each column scrolls on its own; narrow screens scroll the row sideways.
-function BoardView({ s, now, act, showArchived, openModels, rpc, report, refetch }: { s: FactoryState; now: number; act: Actions; showArchived: boolean; openModels: (t: Target) => void; rpc: ReturnType<typeof useRpc<typeof rpcContract>>; report: (e: unknown) => void; refetch: () => void }) {
+function BoardView({ s, now, act, showArchived, openTicket, rpc, report, refetch }: { s: FactoryState; now: number; act: Actions; showArchived: boolean; openTicket: (id: string) => void; rpc: ReturnType<typeof useRpc<typeof rpcContract>>; report: (e: unknown) => void; refetch: () => void }) {
   const [panel, setPanel] = useState<string | null>(null);
   return (
     <div className="cos-board flex h-full min-h-0 snap-x snap-mandatory items-stretch gap-2 overflow-x-auto overflow-y-hidden p-2">
@@ -574,7 +570,7 @@ function BoardView({ s, now, act, showArchived, openModels, rpc, report, refetch
             </div>
             {st && panel === col ? <ColumnPanel s={s} stage={st} rpc={rpc} report={report} refetch={refetch} /> : null}
             <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto overflow-x-hidden p-2">
-              {items.map((t) => <TicketCard key={t.id} t={t} s={s} now={now} act={act} openModels={openModels} />)}
+              {items.map((t) => <TicketCard key={t.id} t={t} s={s} now={now} act={act} openTicket={openTicket} />)}
             </div>
           </section>
         );
@@ -740,6 +736,133 @@ function FloorView({ s, now, rpc, report, refetch }: { s: FactoryState; now: num
 }
 
 
+/** Ready queue order, as nextDispatches takes it: rework first, then board order. */
+const queuePos = (t: Ticket, s: FactoryState) => s.tickets.filter((x) => x.state === "Ready").sort((a, b) => Number(b.rework) - Number(a.rework)).indexOf(t) + 1;
+const WIN_STAGES = ["build", "verify", "ship"] as const;
+const WIN_SELECT = "min-h-9 w-full border border-input bg-background px-2 text-xs";
+
+/** The large ticket window (a full-screen sheet on a phone). Left: details, model per stage, same-plan tickets. Right: agent panel (later tickets). */
+function TicketWindow({ s, id, act, rpc, report, refetch, compact, open, close }: { s: FactoryState; id: string; act: Actions; rpc: Rpc; report: (e: unknown) => void; refetch: () => void; compact: boolean; open: (id: string) => void; close: () => void }) {
+  const t = s.tickets.find((x) => x.id === id);
+  const closeRef = useRef<HTMLButtonElement>(null);
+  const [editing, setEditing] = useState(false);
+  useEffect(() => {
+    closeRef.current?.focus();
+    const esc = (e: KeyboardEvent) => { if (e.key === "Escape") close(); };
+    window.addEventListener("keydown", esc);
+    return () => window.removeEventListener("keydown", esc);
+  }, [close, id]);
+  if (t === undefined) return null;
+  const col = t.state === "Dropped" ? "Done" : t.state;
+  const plan = s.tickets.find((p) => p.id === t.planId) ?? s.tickets.find((p) => p.items?.includes(t.id));
+  const siblings = plan ? s.tickets.filter((x) => x.planId === plan.id || plan.items?.includes(x.id)) : [];
+  const blocked = blockedBy(t, s.tickets);
+  const ready = t.state === "Ready";
+  const canEdit = t.claim === null && (ready || t.state === "Needs human" || (t.parked === true && t.state !== "Done" && t.state !== "Archived" && t.state !== "Dropped"));
+  const call = (p: Promise<unknown>) => void p.then(refetch, report);
+  const setModel = (stage: Stage, field: "model" | "effort", value: string) => call(rpc.call("set_model", { scope: "ticket", key: t.id, stage, field, value: value === "" ? null : value }));
+  const reset = () => call((async () => { for (const st of WIN_STAGES) for (const f of ["model", "effort"] as const) if (t.models?.[st]?.[f] !== undefined) await rpc.call("set_model", { scope: "ticket", key: t.id, stage: st, field: f, value: null }); })());
+  const sec = "fx-label text-[12px] text-foreground";
+  return (
+    <>
+      <div className="fixed inset-0 z-40 bg-black/60" onClick={close} />
+      <div role="dialog" aria-modal="true" aria-label={`${t.id} ${t.title}`} style={colAccent(col)}
+        className={cn("cos-board fixed z-50 flex flex-col border border-border bg-card text-sm shadow-2xl", compact ? "inset-x-0 bottom-0 top-12" : "left-1/2 top-1/2 h-[min(800px,calc(100vh-48px))] w-[min(1180px,calc(100vw-48px))] -translate-x-1/2 -translate-y-1/2")}>
+        {compact ? null : <Corners />}
+        <header className="flex shrink-0 items-start gap-3 border-b border-border px-4 pb-3 pt-4 md:px-5">
+          <div className="flex min-w-0 flex-1 flex-col gap-2">
+            <div className="flex min-w-0 flex-wrap items-center gap-2 text-[11px]">
+              <span className="fx-mono text-muted-foreground">{t.id}</span>
+              {t.jira ? <span className="fx-mono bg-secondary px-1.5 py-0.5">{t.jira}</span> : null}
+              <span className="border px-1.5 py-0.5" style={{ color: "var(--cos-ac)", borderColor: "var(--cos-ac)" }}>{t.state}{ready ? ` · #${queuePos(t, s)} in queue` : ""}</span>
+              <span className="inline-flex border border-input">
+                <span className="px-1.5 py-0.5">{repoTagOf(t)}</span>
+                {t.projectTag ? <span className="border-l border-input bg-muted px-1.5 py-0.5">{t.projectTag}</span> : null}
+              </span>
+              {plan ? <span className="text-muted-foreground">Planned in <button type="button" className="hover:underline" style={{ color: "var(--fx-plan)" }} onClick={() => open(plan.id)}>{plan.id} · {plan.title}</button></span> : null}
+            </div>
+            <h2 className="text-2xl font-bold leading-tight md:text-3xl" style={{ fontFamily: "var(--fx-head)", color: "var(--cos-ac)" }}>{t.title}</h2>
+          </div>
+          <button ref={closeRef} type="button" aria-label="Close" className="p-1 text-muted-foreground hover:text-foreground" onClick={close}><Icon name="X" className="size-5" /></button>
+        </header>
+        <div className="flex min-h-0 flex-1 flex-col overflow-y-auto md:grid md:grid-cols-[minmax(0,1.25fr)_minmax(0,1fr)] md:overflow-hidden">
+          <div className="flex min-w-0 flex-col gap-6 px-4 py-5 md:overflow-y-auto md:border-r md:border-border md:px-5">
+            <section className="flex flex-col gap-3">
+              <div className="flex items-center">
+                <h3 className={sec}>Details</h3>
+                {canEdit && !editing ? <button type="button" className="ml-auto flex items-center gap-1 text-[11px] font-semibold text-muted-foreground hover:text-foreground" onClick={() => setEditing(true)}><Icon name="Pencil" className="size-3" /> Edit directly</button> : null}
+              </div>
+              {editing && canEdit ? <EditForm t={t} act={act} done={() => setEditing(false)} /> : t.body.trim() ? <div className="text-[13px] leading-relaxed"><Markdown content={t.body} /></div> : <p className="text-muted-foreground">No description.</p>}
+              <div className="fx-label text-[10px] text-muted-foreground">Acceptance criteria · Verify checks these</div>
+              {t.acceptance?.length ? (
+                <ul className="flex flex-col gap-2">
+                  {t.acceptance.map((a, i) => <li key={i} className="flex items-start gap-2.5 text-[13px]"><span aria-hidden className="mt-0.5 size-3.5 shrink-0 border border-[#7aa2f7]" />{a}</li>)}
+                </ul>
+              ) : <p className="text-[12px] text-muted-foreground">None on this ticket.</p>}
+            </section>
+            {t.state === "Done" || t.state === "Archived" || t.state === "Dropped" ? null : (
+              <section className="flex flex-col">
+                <div className="flex items-center border-b border-border pb-2">
+                  <h3 className={sec}>Model per stage</h3>
+                  {t.models && WIN_STAGES.some((st) => t.models?.[st]) ? <button type="button" className="ml-auto text-[11px] font-semibold text-muted-foreground hover:text-foreground" onClick={reset}>Reset to inherited</button> : null}
+                </div>
+                {WIN_STAGES.map((st) => {
+                  const o = t.models?.[st] ?? {};
+                  const r = resolve(s.models, { ...t, models: undefined }, st); // what it inherits
+                  const own = o.model !== undefined || o.effort !== undefined;
+                  return (
+                    <div key={st} className="grid grid-cols-[64px_minmax(0,1.4fr)_minmax(0,1fr)] items-center gap-2 border-b border-border py-2.5 md:grid-cols-[80px_minmax(0,1.4fr)_minmax(0,1fr)_minmax(0,1fr)]">
+                      <span className="text-base font-bold" style={{ fontFamily: "var(--fx-head)", color: `var(--fx-${COL_VAR[STAGE_LABEL[st]]})` }}>{STAGE_LABEL[st]}</span>
+                      <select aria-label={`${STAGE_LABEL[st]} model`} className={WIN_SELECT} value={o.model ?? ""} onChange={(e) => setModel(st, "model", e.target.value)}>
+                        <option value="">Inherit · {modelLabel(r.model)}</option>
+                        {MODELS.map((m) => <option key={m} value={m}>{modelLabel(m)}</option>)}
+                      </select>
+                      <select aria-label={`${STAGE_LABEL[st]} effort`} className={WIN_SELECT} value={o.effort ?? ""} onChange={(e) => setModel(st, "effort", e.target.value)}>
+                        <option value="">Inherit · {r.effort}</option>
+                        {EFFORTS.map((x) => <option key={x} value={x}>{x}</option>)}
+                      </select>
+                      <span className="col-span-3 text-[11px] text-muted-foreground md:col-span-1">{own ? "Set here" : `Inherited from ${r.from.model === "column" ? "column default" : r.from.model}`}</span>
+                    </div>
+                  );
+                })}
+              </section>
+            )}
+            {plan ? (
+              <section className="flex flex-col gap-1">
+                <h3 className={sec}>From the same plan <span className="ml-1 normal-case tracking-normal text-muted-foreground">{plan.id} · {siblings.length} ticket{siblings.length === 1 ? "" : "s"}</span></h3>
+                {siblings.map((x) => (
+                  <button key={x.id} type="button" disabled={x.id === t.id} onClick={() => open(x.id)} className={cn("flex min-w-0 items-center gap-3 border-b border-border px-2 py-2.5 text-left text-[13px] hover:bg-state-hover disabled:hover:bg-transparent", x.id === t.id && "bg-muted")}>
+                    <span className="fx-mono w-12 shrink-0 text-[11px] text-muted-foreground">{x.id}</span>
+                    <span className="min-w-0 flex-1 truncate">{x.title}</span>
+                    <span className="shrink-0 text-[11px]" style={x.id === t.id ? undefined : { color: `var(--fx-${COL_VAR[x.state === "Dropped" ? "Done" : x.state] ?? "ready"})` }}>{x.id === t.id ? "This ticket" : x.state}</span>
+                  </button>
+                ))}
+              </section>
+            ) : null}
+          </div>
+          <aside aria-label="Agent panel" className="flex min-h-[200px] min-w-0 flex-col items-center justify-center gap-2 border-t border-border bg-background/40 p-6 text-center text-muted-foreground md:border-t-0">
+            <span className="grid size-10 place-items-center border" style={{ borderColor: "var(--fx-plan)", color: "var(--fx-plan)" }}><Icon name="Bot" className="size-5" /></span>
+            <span className="fx-label text-[11px]">Agent panel</span>
+            <span className="max-w-[260px] text-[12px]">The planner chat for this ticket shows here in a later release.</span>
+          </aside>
+        </div>
+        {ready ? (
+          <footer className="flex shrink-0 flex-wrap items-center gap-2 border-t border-border px-4 py-3 md:px-5">
+            <button type="button" className="text-[13px] font-bold hover:underline" style={{ fontFamily: "var(--fx-head)" }} onClick={() => call(rpc.call("move", { id: t.id, to: "Plan" }))}>Send back to Plan</button>
+            <button type="button" className="text-[13px] font-bold hover:underline" style={{ fontFamily: "var(--fx-head)", color: "var(--cos-c-bad)" }} onClick={() => call(rpc.call("move", { id: t.id, to: "Dropped" }))}>Drop</button>
+            <span className="flex-1" />
+            <span className="w-full text-right text-[11px] text-muted-foreground md:w-auto" role={blocked.length ? "status" : undefined} style={blocked.length ? { color: "var(--fx-needs)" } : undefined}>
+              {blocked.length ? `Blocked by ${blocked.join(", ")}` : "Start now jumps the queue and takes the next free slot"}
+            </span>
+            <Button size="sm" variant="outline" className="rounded-none" disabled={queuePos(t, s) === 1} onClick={() => call(rpc.call("priority", { id: t.id, before: null }))}>Move to front</Button>
+            <Button size="sm" className="rounded-none" disabled={blocked.length > 0} onClick={() => call(rpc.call("start_now", { id: t.id }))}><Icon name="Play" className="size-3.5" /> Start now</Button>
+          </footer>
+        ) : null}
+      </div>
+    </>
+  );
+}
+
 type Actions = { archive: (id: string, archived: boolean) => void; edit: (id: string, f: Fields) => Promise<unknown>; dispatch: (id: string) => void; decide: (id: string, i: number) => void; mark: (id: string, i: number) => void; view: (id: string, i: number) => void };
 
 function FactoryPage() {
@@ -752,6 +875,7 @@ function FactoryPage() {
   const setPool = (n: number) => { if (n >= 1 && n <= 50) void rpc.call("set_pool", { size: n }).then(refetch, report); };
   const [models, setModels] = useState<Target | null>(null);
   const [view, setView] = useState<{ id: string; index: number } | null>(null);
+  const [ticketId, setTicketId] = useState<string | null>(null);
   const [busy, setBusy] = useState<"handoff" | "reload" | null>(null);
   const run = (k: "handoff" | "reload") => {
     setBusy(k);
@@ -807,7 +931,7 @@ function FactoryPage() {
             </p>
           ) : (
             <>
-              {tab !== "floor" ? <div className={cn("min-h-0", tab === "both" ? "flex-[3]" : "flex-1")}><BoardView s={data} now={now} act={act} showArchived={showArchived} openModels={setModels} rpc={rpc} report={report} refetch={refetch} /></div> : null}
+              {tab !== "floor" ? <div className={cn("min-h-0", tab === "both" ? "flex-[3]" : "flex-1")}><BoardView s={data} now={now} act={act} showArchived={showArchived} openTicket={setTicketId} rpc={rpc} report={report} refetch={refetch} /></div> : null}
               {tab !== "board" ? <div className={cn("min-h-0 overflow-y-auto", tab === "both" ? "mt-3 flex-[2]" : "flex-1")}><FloorView s={data} now={now} rpc={rpc} report={report} refetch={refetch} /></div> : null}
             </>
           )}
@@ -815,6 +939,7 @@ function FactoryPage() {
         {data !== null && data.tickets.length > 0 ? <ReposStrip s={data} open={setModels} /> : null}
       </div>
       {models !== null && data !== null ? <SettingsDrawer s={data} target={models} rpc={rpc} report={report} refetch={refetch} close={() => setModels(null)} /> : null}
+      {ticketId !== null && data !== null ? <TicketWindow s={data} id={ticketId} act={act} rpc={rpc} report={report} refetch={refetch} compact={compact} open={setTicketId} close={() => setTicketId(null)} /> : null}
       {view === null ? null : <OutputViewer key={`${view.id}/${view.index}`} {...view} close={() => setView(null)} />}
       {chatId === null ? null : <ForemanChat threadId={chatId} compact={compact} close={() => setChatId(null)} />}
     </div>
