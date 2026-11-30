@@ -27,18 +27,20 @@ const COLUMNS = ["Plan", "Ready", "Build", "Verify", "Needs human", "Shipping", 
 function useFactory() {
   const rpc = useRpc<typeof rpcContract>();
   const [data, setData] = useState<FactoryState | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const report = useCallback((e: unknown) => setError(e instanceof Error ? e.message : String(e)), []);
+  // Fetch and action errors stay apart: a good poll clears only the fetch error.
+  const [fetchError, setFetchError] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const report = useCallback((e: unknown) => setActionError(e instanceof Error ? e.message : String(e)), []);
   const refetch = useCallback(() => {
-    rpc.call("state").then((s) => { setData(s); setError(null); }, report);
-  }, [rpc, report]);
+    rpc.call("state").then((s) => { setData(s); setFetchError(null); }, (e: unknown) => setFetchError(e instanceof Error ? e.message : String(e)));
+  }, [rpc]);
   useEffect(() => {
     refetch();
     const timer = setInterval(refetch, 15_000); // keeps lease ages and villager states current
     return () => clearInterval(timer);
   }, [refetch]);
   useRealtime("factory-changed", refetch);
-  return { rpc, data, error, report, refetch };
+  return { rpc, data, fetchError, actionError, dismiss: () => setActionError(null), report, refetch };
 }
 
 type Villager = "working" | "idle" | "stuck" | "waiting";
@@ -1321,7 +1323,7 @@ function ItemsPage({ s, id, act, rpc, report, refetch, compact, open, close }: {
 type Actions = { archive: (id: string, archived: boolean) => void; edit: (id: string, f: Fields) => Promise<unknown>; dispatch: (id: string) => void; decide: (id: string, i: number) => void; mark: (id: string, i: number) => void; view: (id: string, i: number) => void };
 
 function FactoryPage() {
-  const { rpc, data, error, report, refetch } = useFactory();
+  const { rpc, data, fetchError, actionError, dismiss, report, refetch } = useFactory();
   const compact = useIsCompactViewport();
   // Overlays sit in the factory pane, so a narrow split pane gets the compact window too.
   const [pane, setPane] = useState<HTMLDivElement | null>(null);
@@ -1387,7 +1389,6 @@ function FactoryPage() {
             </Button>
           </span>
         </div>
-        {error === null ? null : <p role="alert" className="mt-3 whitespace-pre-wrap text-sm text-destructive"><CopyText text={error} /></p>}
         <div className="mt-3 flex min-h-0 flex-1 flex-col">
           {data === null ? (
             <p className="rounded-lg border border-dashed border-border px-4 py-6 text-center text-sm text-muted-foreground">Loading…</p>
@@ -1408,6 +1409,15 @@ function FactoryPage() {
       {ticketId !== null && data !== null ? <TicketWindow s={data} id={ticketId} act={act} rpc={rpc} report={report} refetch={refetch} compact={paneCompact} open={setTicketId} items={(id) => { setTicketId(null); setItemsId(id); }} close={() => setTicketId(null)} /> : null}
       {itemsId !== null && data !== null ? <ItemsPage s={data} id={itemsId} act={act} rpc={rpc} report={report} refetch={refetch} compact={paneCompact} open={(id) => { setItemsId(null); setTicketId(id); }} close={() => setItemsId(null)} /> : null}
       {view === null ? null : <OutputViewer key={`${view.id}/${view.index}`} {...view} close={() => setView(null)} />}
+      {fetchError === null && actionError === null ? null : (
+        <div role="alert" className="absolute inset-x-3 top-3 z-[60] flex items-start gap-2 border border-destructive bg-background px-3 py-2 text-sm text-destructive shadow-xl">
+          <div className="min-w-0 flex-1 whitespace-pre-wrap break-words">
+            {actionError === null ? null : <p><CopyText text={actionError} /></p>}
+            {fetchError === null ? null : <p><CopyText text={fetchError} /></p>}
+          </div>
+          {actionError === null ? null : <button type="button" aria-label="Dismiss error" className="p-0.5 text-muted-foreground hover:text-foreground" onClick={dismiss}><Icon name="X" className="size-4" /></button>}
+        </div>
+      )}
       {chatId === null ? null : <ForemanChat threadId={chatId} compact={compact} close={() => setChatId(null)} />}
     </div>
   );
