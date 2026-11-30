@@ -56,8 +56,9 @@ bb factory submit F-5 --note "<handoff for the verifier>" \
 
 ## Plan station
 
-1. Read the ticket. Read the Jira issue with any Jira tool you have.
+1. Read the ticket. If it has a Jira key, read the Jira issue with any Jira tool you have.
    If you have none, raise a `stuck` card (`bb factory needs`). Do not guess the issue.
+   If it has no Jira key, the ticket body is the issue.
 2. Split the issue into items. Each item has a title, a kind (`code`, `research`, `review`, `plan`, `doc`),
    an absolute repo path and acceptance (how to check it is done).
 3. Propose all items once:
@@ -136,7 +137,7 @@ An option may carry one action that the factory does itself after the click.
 Use an action only when it fits. The label must say what it does ("Reload and continue").
 - `reload-plugin`: build and reload the factory plugin.
 - `start-ticket`: start a fresh builder (state `Ready`).
-- `retry-station`: start a fresh worker for the station (state `Ready` or `Verify`).
+- `retry-station`: start a fresh worker for the station (state `Ready`, `Plan` or `Verify`).
 No other action runs.
 
 An answer that sends the ticket to `Ready` parks it, unless the option starts it.

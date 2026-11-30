@@ -319,3 +319,12 @@ test("build submit: the plugin's own repo builds first (fail -> rework); other r
   assert.equal(g.state, "Verify");
   assert.ok(g.log.some((l) => l.text === "reloaded for verify"));
 });
+
+test("add --kind plan starts in Plan, with no Jira key", async () => {
+  const { run, kv } = await host();
+  const a = await run(["add", "plan it", "--repo", "/tmp", "--kind", "plan", "--json"], { projectId: "p" });
+  assert.equal(a.exitCode, 0, a.stderr);
+  const id = JSON.parse(a.stdout!).id as string;
+  const t = (await kv.get<Board>("board"))!.tickets.find((x) => x.id === id)!;
+  assert.deepEqual([t.state, t.jira], ["Plan", null]);
+});

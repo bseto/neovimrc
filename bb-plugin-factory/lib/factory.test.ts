@@ -4,7 +4,7 @@ import { mkdtemp, mkdir, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { artifactIndex, stampAt } from "./stamp.ts";
-import { addOutput, addPlanTickets, HUMAN_ONLY, MASKED, applyStall, proposePlan, claim, decide, DROP, insideRoot, makeSummary, markOutput, nextDispatches, raiseNeeds, reject, serialStore, setArchived, settle, stallStep, submit, waitsOn, type Board, type Ticket } from "./factory.ts";
+import { addOutput, addPlanTickets, HUMAN_ONLY, MASKED, applyStall, proposePlan, startState, claim, decide, DROP, insideRoot, makeSummary, markOutput, nextDispatches, raiseNeeds, reject, serialStore, setArchived, settle, stallStep, submit, waitsOn, type Board, type Ticket } from "./factory.ts";
 
 const ticket = (): Ticket => ({
   id: "F-1", title: "t", body: "", jira: null, repo: "/r", projectId: "p", state: "Ready", claim: null,
@@ -338,4 +338,12 @@ test("archive and unarchive: only Done <-> Archived; the card link skips none ou
   assert.throws(() => setArchived(t, false, 5), /only a Archived ticket/);
   assert.equal(artifactIndex({ outputs: [{ kind: "none", link: "" }] }), -1);
   assert.equal(artifactIndex({ outputs: [{ kind: "jira", link: "DB-1" }, { kind: "doc", link: "bb-plugin-factory/p/docs/F-1-x.md" }] }), 1);
+});
+
+test("plan tickets start in Plan; a stalled plan card can retry at Plan", () => {
+  assert.deepEqual(["plan", "code", undefined].map((k) => startState(k as never)), ["Plan", "Ready", "Ready"]);
+  const t = { ...ticket(), kind: "plan" as const, state: "Plan" as const };
+  const o = { label: "Retry plan now", to: "Plan" as const, effect: "e", action: "retry-station" as const };
+  raiseNeeds(t, { kind: "stuck", ask: "Retry?", why: "w.", where: "x", options: [o] }, 1);
+  assert.equal(t.needs?.options[0].to, "Plan");
 });

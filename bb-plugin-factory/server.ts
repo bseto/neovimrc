@@ -9,7 +9,7 @@ import { defineRpcContract, type BbPluginApi, type ExperimentalPluginRpcHandlerC
 import { z } from "zod";
 import {
   ACTIONS, activeCount, addBatch, DEFAULT_CHECK, isCode, MASKED, addOutput, addPlanTickets, docsProject, applyStall, claim, decide, held, heartbeat, HUMAN_ONLY, insideRoot, isFinal, makeSummary, markOutput, DEFAULT_POOL, NEEDS_LIMIT, nextDispatches, OUTPUT_KINDS, proposePlan, raiseNeeds, REASONS, reject, setArchived,
-  KINDS, serialStore, settle, STATES, stallStep, stationFor, submit, waitsOn,
+  KINDS, serialStore, settle, STATES, stallStep, startState, stationFor, submit, waitsOn,
   type Action, type BatchItem, type Board, type Evidence, type Kind, type Option, type Output, type Reason, type State, type Ticket,
 } from "./lib/factory.ts";
 import { assertReadOnlyGh, readPr, watchPr, type PrRead } from "./lib/shipping.ts";
@@ -336,7 +336,7 @@ export default async function plugin(bb: BbPluginApi) {
     return [
       `You are the factory ${station} worker for ticket ${t.id}. Follow the factory-worker skill.`,
       `The ticket below is your whole context. Run "bb factory show ${t.id}" for the latest copy.`,
-      ...(station === "plan" ? [`Read Jira ${t.jira} (use any Jira tool you have; if you have none, raise a stuck card). Split it into items and run "bb factory propose ${t.id} --item <json>..." once.`] : []),
+      ...(station === "plan" ? [`${t.jira ? `Read Jira ${t.jira} (use any Jira tool you have; if you have none, raise a stuck card)` : "There is no Jira key: read the ticket body"}. Split it into items and run "bb factory propose ${t.id} --item <json>..." once.`] : []),
       "",
       detail(t),
     ].join("\n");
@@ -716,7 +716,7 @@ export default async function plugin(bb: BbPluginApi) {
     commands: [
       { name: "list", summary: "List tickets", usage: "bb factory list [--json]" },
       { name: "show", summary: "Show one ticket with its evidence", usage: "bb factory show <id> [--json]" },
-      { name: "add", summary: "Add a Ready ticket", usage: `bb factory add <title> --repo <path> [--kind <${KINDS.join("|")}>] [--jira <KEY>] [--body <text>] [--project <tag>] [--depends F-3,F-4]` },
+      { name: "add", summary: "Add a ticket (Ready; kind plan starts in Plan)", usage: `bb factory add <title> --repo <path> [--kind <${KINDS.join("|")}>] [--jira <KEY>] [--body <text>] [--project <tag>] [--depends F-3,F-4]` },
       { name: "batch", summary: "Add several Ready tickets with dependencies, all or none", usage: "bb factory batch --item <json>..." },
       { name: "graph", summary: "Show the dependency tree", usage: "bb factory graph [<id>]" },
       { name: "models", summary: "Read-only: model and effort per stage for the columns or one ticket", usage: "bb factory models [<id>] [--json]" },
@@ -768,7 +768,7 @@ export default async function plugin(bb: BbPluginApi) {
             const t = await store.write((b) => {
               checkDeps(b.tickets, new Map([[`F-${b.nextId}`, dependsOn]]));
               const t: Ticket = {
-                id: `F-${b.nextId++}`, title, kind, ...(dependsOn.length ? { dependsOn } : {}), body: f.one("body"), jira: f.one("jira") || null, repo, ...(f.one("project") ? { projectTag: f.one("project") } : {}), projectId, state: "Ready",
+                id: `F-${b.nextId++}`, title, kind, ...(dependsOn.length ? { dependsOn } : {}), body: f.one("body"), jira: f.one("jira") || null, repo, ...(f.one("project") ? { projectTag: f.one("project") } : {}), projectId, state: startState(kind),
                 claim: null, builderThreadId: null, rework: false, attempts: 0, handoff: "", summary: null, evidence: [], needs: null, outputs: [],
                 log: [{ at: now, text: "added" }],
               };

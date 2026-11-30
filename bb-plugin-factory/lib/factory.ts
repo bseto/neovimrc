@@ -112,6 +112,9 @@ export function makeSummary(headline: string, bullets: string[], now: number): S
 
 const note = (t: Ticket, now: number, text: string) => void t.log.push({ at: now, text });
 
+/** A plan ticket starts at the plan station, with or without a Jira key. */
+export const startState = (kind?: Kind): State => (kind === "plan" ? "Plan" : "Ready");
+
 export function stationFor(t: Ticket): Station | null {
   return t.state === "Plan" ? "plan" : t.state === "Ready" ? "build" : t.state === "Verify" ? "verify" : null;
 }
@@ -211,8 +214,8 @@ export function raiseNeeds(t: Ticket, n: Omit<NeedsHuman, "from" | "at">, now: n
   for (const o of n.options) {
     if (!o.effect?.trim()) throw new Error(`Option "${o.label}" needs an effect line that says what happens next, in plain words.`);
     if (o.action !== undefined && !ACTIONS.includes(o.action)) throw new Error(`Option "${o.label}": action must be one of ${ACTIONS.join(", ")}.`);
-    if ((o.action === "start-ticket" && o.to !== "Ready") || (o.action === "retry-station" && o.to !== "Ready" && o.to !== "Verify")) {
-      throw new Error(`Option "${o.label}": ${o.action} needs the target ${o.action === "start-ticket" ? "Ready" : "Ready or Verify"}.`);
+    if ((o.action === "start-ticket" && o.to !== "Ready") || (o.action === "retry-station" && o.to !== "Ready" && o.to !== "Plan" && o.to !== "Verify")) {
+      throw new Error(`Option "${o.label}": ${o.action} needs the target ${o.action === "start-ticket" ? "Ready" : "Ready, Plan or Verify"}.`);
     }
     if (o.to !== t.state && o.to !== "Ready" && o.to !== "Verify" && !(o.to === "Done" && t.plan)) throw new Error(`Option "${o.label}" -> ${o.to}: target must be the current state (${t.state}), Ready or Verify.`);
     // A "drop" to Ready restarts at once and loops; the built-in Drop goes to Dropped.
@@ -450,7 +453,7 @@ export function serialStore(kv: { get<T>(k: string): Promise<T | undefined>; set
 export function addPlanTickets(b: Board, t: Ticket, now: number): string[] {
   return (t.plan ?? []).map((x) => {
     const n: Ticket = {
-      id: `F-${b.nextId++}`, title: x.title, body: `Kind: ${x.kind}\nPlanned from ${t.jira ?? t.id}.\n\nAcceptance: ${x.acceptance}`, jira: t.jira, repo: x.repo, projectId: t.projectId, state: "Ready", kind: x.kind,
+      id: `F-${b.nextId++}`, title: x.title, body: `Kind: ${x.kind}\nPlanned from ${t.jira ?? t.id}.\n\nAcceptance: ${x.acceptance}`, jira: t.jira, repo: x.repo, projectId: t.projectId, state: startState(x.kind), kind: x.kind,
       claim: null, builderThreadId: null, rework: false, attempts: 0, handoff: "", summary: null, evidence: [], needs: null, outputs: [],
       log: [{ at: now, text: `planned from ${t.id}` }],
     };
@@ -480,7 +483,7 @@ export function addBatch(b: Board, items: BatchItem[], projectId: string, now: n
   for (const x of items) {
     b.tickets.push({
       id: ids[x.key.trim()], title: x.title.trim(), kind: x.kind ?? "code", body: x.body ?? "", jira: x.jira || null, repo: x.repo, ...(x.projectTag ? { projectTag: x.projectTag } : {}),
-      dependsOn: deps(x), projectId, state: "Ready", claim: null, builderThreadId: null, rework: false, attempts: 0, handoff: "", summary: null, evidence: [], needs: null, outputs: [],
+      dependsOn: deps(x), projectId, state: startState(x.kind), claim: null, builderThreadId: null, rework: false, attempts: 0, handoff: "", summary: null, evidence: [], needs: null, outputs: [],
       log: [{ at: now, text: "added in a batch" }],
     });
   }
