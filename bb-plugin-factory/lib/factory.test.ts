@@ -353,6 +353,24 @@ test("plan: propose raises one card; approve adds Ready tickets; bad items are r
   assert.match(b.tickets[1].body, /tests pass/);
 });
 
+test("plan: items carry key/dependsOn; approve adds them in one batch; unknown key and cycle refused at propose", () => {
+  const t = { ...ticket(), id: "F-1", state: "Plan" as const, jira: "DB-1" };
+  const old = { ...ticket(), id: "F-12", state: "Done" as const };
+  const b: Board = { nextId: 20, tickets: [t, old] };
+  claim(t, "p1", 0);
+  const it = (o: object) => JSON.stringify({ kind: "code", repo: "/r", acceptance: "ok", ...o });
+  assert.throws(() => proposePlan(t, "p1", [it({ title: "A", key: "a", dependsOn: ["zz"] })], 1, b), /no ticket ZZ/);
+  assert.throws(() => proposePlan(t, "p1", [it({ title: "A", key: "a", dependsOn: ["b"] }), it({ title: "B", key: "b", dependsOn: ["a"] })], 1, b), /cycle/);
+  assert.equal(b.nextId, 20);
+  assert.equal(b.tickets.length, 2);
+  proposePlan(t, "p1", [it({ title: "A", key: "a" }), it({ title: "B", dependsOn: ["a", "F-12"] })], 1, b);
+  assert.match(t.needs!.where ?? "", /B \(\/r\) - ok \(after: a, F-12\)/);
+  decide(t, 0, 2);
+  assert.deepEqual(addPlanTickets(b, t, 2), ["F-20", "F-21"]);
+  assert.deepEqual(b.tickets.find((x) => x.id === "F-21")!.dependsOn, ["F-20", "F-12"]);
+  assert.deepEqual(b.tickets.find((x) => x.id === "F-20")!.dependsOn, []);
+});
+
 test("plan: Plan tickets are dispatched and requeue to Plan", () => {
   const t = { ...ticket(), state: "Plan" as const };
   assert.deepEqual(nextDispatches({ nextId: 2, tickets: [t] }), [t.id]);

@@ -63,6 +63,10 @@ bb factory submit F-5 --note "<handoff for the verifier>" \
    an absolute repo path and acceptance (how to check it is done).
 3. Propose all items once:
    `bb factory propose <id> --item '{"title":"..","kind":"code","repo":"/abs/path","acceptance":".."}' --item '...'`
+   When order matters, give an item a `"key"` and list what must finish first in
+   `"dependsOn"`: keys of other items in this proposal, or existing F-ids
+   (`{"key":"api",..}`, `{"title":"UI",..,"dependsOn":["api","F-12"]}`).
+   The plugin refuses an unknown key or a cycle.
    This raises one Needs human card with the breakdown. Stop and wait.
 4. Approve: the items become Ready tickets. Redo: you get a message; propose again.
 

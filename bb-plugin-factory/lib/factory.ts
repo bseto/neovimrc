@@ -72,7 +72,8 @@ export type Ticket = {
   outputs: Output[];
   log: { at: number; text: string }[];
 };
-export type PlanItem = { title: string; kind: Kind; repo: string; acceptance: string };
+/** `key` names the item for other items' dependsOn; dependsOn holds keys of this plan or existing F-ids. */
+export type PlanItem = { title: string; kind: Kind; repo: string; acceptance: string; key?: string; dependsOn?: string[] };
 export const ITEM_KINDS = KINDS;
 export type Board = { nextId: number; tickets: Ticket[] };
 export const OUTPUT_KINDS = ["pr", "report", "doc", "commit", "jira", "none"] as const;
@@ -236,7 +237,7 @@ export function raiseNeeds(t: Ticket, n: Omit<NeedsHuman, "from" | "at">, now: n
 }
 
 /** Plan worker: validates the items, stores them and raises the one approval card. Approve -> items become Ready tickets. */
-export function proposePlan(t: Ticket, threadId: string | undefined, raw: string[], now: number): PlanItem[] {
+export function proposePlan(t: Ticket, threadId: string | undefined, raw: string[], now: number, b: Board = { nextId: 1, tickets: [t] }): PlanItem[] {
   const c = holder(t, threadId);
   if (c.station !== "plan") throw new Error(`${t.id}: only a plan worker can propose.`);
   if (raw.length === 0) throw new Error(`${t.id}: give at least one --item '{"title":"..","kind":"${ITEM_KINDS.join("|")}","repo":"/abs/path","acceptance":".."}'.`);
@@ -248,14 +249,16 @@ export function proposePlan(t: Ticket, threadId: string | undefined, raw: string
     if (item.title === "" || item.acceptance === "") throw new Error(`Item ${i + 1} needs title and acceptance.`);
     if (!ITEM_KINDS.includes(item.kind)) throw new Error(`Item ${i + 1}: kind must be one of ${ITEM_KINDS.join(", ")}.`);
     if (!item.repo.startsWith("/")) throw new Error(`Item ${i + 1}: repo must be an absolute path.`);
-    return item;
+    const deps = Array.isArray(o.dependsOn) ? o.dependsOn.filter((d): d is string => typeof d === "string" && d.trim() !== "").map((d) => d.trim()) : [];
+    return { ...item, ...(f("key") ? { key: f("key") } : {}), ...(deps.length ? { dependsOn: deps } : {}) };
   });
+  addBatch({ nextId: b.nextId, tickets: [...b.tickets] }, planBatch(t, items), t.projectId, now); // dry run on a copy: unknown key or cycle throws here
   t.plan = items;
   raiseNeeds(t, {
     kind: "decide",
     ask: `Approve this breakdown of ${t.jira ?? t.title}?`,
     why: "The plan worker split the issue into the items below. Nothing starts until you approve.",
-    where: `Proposed:\n${items.map((x, i) => `${i + 1}. [${x.kind}] ${x.title} (${x.repo}) - ${x.acceptance}`).join("\n")}`,
+    where: `Proposed:\n${items.map((x, i) => `${i + 1}. ${x.key ? `(${x.key}) ` : ""}[${x.kind}] ${x.title} (${x.repo}) - ${x.acceptance}${x.dependsOn ? ` (after: ${x.dependsOn.join(", ")})` : ""}`).join("\n")}`,
     options: [
       { label: `Approve: add ${items.length} ticket${items.length === 1 ? "" : "s"}`, to: "Done", effect: "The items become Ready tickets and start by themselves." },
       { label: "Redo the plan", to: "Plan", effect: "The plan worker revises the breakdown." },
@@ -482,17 +485,16 @@ export function serialStore(kv: { get<T>(k: string): Promise<T | undefined>; set
   return { read, write, ticket };
 }
 
-/** Approved plan: each item becomes a Ready ticket. The plan ticket is Done (decide moved it). */
+/** Plan items as batch items. An item without a key gets its 1-based number as key. */
+const planBatch = (t: Ticket, items: PlanItem[]): BatchItem[] =>
+  items.map((x, i) => ({ key: x.key ?? `${i + 1}`, title: x.title, repo: x.repo, kind: x.kind, jira: t.jira, dependsOn: x.dependsOn, body: `Kind: ${x.kind}\nPlanned from ${t.jira ?? t.id}.\n\nAcceptance: ${x.acceptance}` }));
+
+/** Approved plan: all items and their dependsOn become Ready tickets in one addBatch. The plan ticket is Done (decide moved it). */
 export function addPlanTickets(b: Board, t: Ticket, now: number): string[] {
-  return (t.plan ?? []).map((x) => {
-    const n: Ticket = {
-      id: `F-${b.nextId++}`, title: x.title, body: `Kind: ${x.kind}\nPlanned from ${t.jira ?? t.id}.\n\nAcceptance: ${x.acceptance}`, jira: t.jira, repo: x.repo, projectId: t.projectId, state: startState(x.kind), kind: x.kind,
-      claim: null, builderThreadId: null, rework: false, attempts: 0, handoff: "", summary: null, evidence: [], needs: null, outputs: [],
-      log: [{ at: now, text: `planned from ${t.id}` }],
-    };
-    b.tickets.push(n);
-    return n.id;
-  });
+  const batch = planBatch(t, t.plan ?? []);
+  if (batch.length === 0) return [];
+  const ids = addBatch(b, batch, t.projectId, now);
+  return batch.map((x) => ids[x.key]);
 }
 
 /** One item of a batch add. `key` is a local name other items use in dependsOn before ids exist; F-ids point at existing tickets. */

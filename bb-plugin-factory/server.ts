@@ -202,7 +202,7 @@ const usage = `Usage:
                     --headline "<Done|To do|Waiting on X|Failed>: <one sentence>" [--bullet <fact>]...(max 4)
   bb factory output <id> <${OUTPUT_KINDS.join("|")}> [<link>] [--reason <text>]  worker: record what the ticket made
   bb factory plan <JIRA-KEY> --repo <path> [--body <text>]  add a Plan ticket; a plan worker splits the Jira issue into items
-  bb factory propose <id> --item <json>...  plan worker: propose items {title,kind,repo,acceptance}; raises the one approval card
+  bb factory propose <id> --item <json>...  plan worker: propose items {title,kind,repo,acceptance,key?,dependsOn?:[key|F-id]}; set key/dependsOn when order matters; raises the one approval card
   bb factory pool [<n>]                    show or set the pool size: max active workers (default ${DEFAULT_POOL})
   bb factory foreman                       show the Foreman (the plugin re-creates it when needed)
   bb factory note [--set "<text>"]         show or set the Foreman's handoff note (max ${NOTE_LINES} lines; injected in its next session)
@@ -856,7 +856,7 @@ export default async function plugin(bb: BbPluginApi) {
           case "propose": {
             if (!id) break;
             const items = flags(args, ["item"]).all("item");
-            const t = await store.ticket(id, (t) => { proposePlan(t, ctx.threadId, items, now); t.summary = makeSummary("To do: approve the breakdown", [`${items.length} items proposed`], now); return structuredClone(t); });
+            const t = await store.write((b) => { const t = b.tickets.find((x) => x.id === id.toUpperCase()); if (t === undefined) throw new Error(`No ticket ${id}. Run "bb factory list".`); proposePlan(t, ctx.threadId, items, now, b); t.summary = makeSummary("To do: approve the breakdown", [`${items.length} items proposed`], now); return structuredClone(t); });
             return ok(t, `${t.id} is now in Needs human with the breakdown. Stop and wait for the answer.`);
           }
           case "edit": {
