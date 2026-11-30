@@ -105,6 +105,8 @@ const FX_CSS = `
 .fx .fx-tag { border:1px solid #4a4d66; padding:0 5px; font-size:10px; color:#c3c5d6; }
 .fx .fx-bar { height:2px; background:#383b52; } .fx .fx-bar > i { display:block; height:100%; background:var(--cos-ac); }
 .fx .cos-card, .fx .fx-col { border-radius:0; }
+/* Ticket description: the host Markdown renders a fenced block as a bare <code> (no <pre>), so make it a block that scrolls. */
+.fx .fx-desc [data-markdown-preview] > code { display:block; white-space:pre; overflow-x:auto; padding:8px 10px; margin:0 0 8px; }
 `;
 
 type Tone = "needs" | "running" | "idle" | "ok" | "bad" | "pr";
@@ -1037,7 +1039,7 @@ function TicketWindow({ s, id, act, rpc, report, refetch, compact, open, items, 
                 {canEdit && !editing ? <button type="button" className="ml-auto flex items-center gap-1 text-[11px] font-semibold text-muted-foreground hover:text-foreground" onClick={() => setEditing(true)}><Icon name="Pencil" className="size-3" /> Edit directly</button> : null}
               </div>
               {editing && canEdit ? <DirectEdit t={t} planner={(liveThread(t.plannerThreadId) ?? (plan?.state === "Plan" ? liveThread(plan.plannerThreadId) : null)) !== null} rpc={rpc} report={report} refetch={refetch} done={() => setEditing(false)} /> : <>
-              {t.body.trim() ? <div className="text-[13px] leading-relaxed"><Markdown content={t.body} /></div> : <p className="text-muted-foreground">No description.</p>}
+              {t.body.trim() ? <div className="fx-desc min-w-0 text-[13px] leading-relaxed"><Markdown content={t.body} /></div> : <p className="text-muted-foreground">No description.</p>}
               <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
                 <span className="fx-label text-[10px] text-muted-foreground">Acceptance criteria · Verify checks these · v{criteriaVersion(t)}</span>
                 {t.verify ? <VerifyBadge v={t.verify} now={criteriaVersion(t)} /> : null}
