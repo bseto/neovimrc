@@ -666,7 +666,7 @@ function FloorView({ s, now, rpc, report, refetch }: { s: FactoryState; now: num
                 <h3 className="flex items-center gap-2 px-1" style={{ color: "var(--cos-ac)" }}>
                   <span className="inline-block h-2.5 w-2.5 shrink-0" style={{ background: "var(--cos-ac)" }} />
                   <span className="fx-title whitespace-nowrap text-base">{l.label}</span>
-                  <span className="whitespace-nowrap text-[11px] text-muted-foreground">{agents} {l.noun}{agents === 1 ? "" : "s"}</span>
+                  <span className="text-[11px] text-muted-foreground">{agents} {l.noun}{agents === 1 ? "" : "s"}{l.col === "Shipping" ? ` · watching ${s.tickets.filter((t) => t.state === "Shipping" || (t.state === "Needs human" && t.needs?.from === "Shipping")).length}` : ""}</span>
                   {l.stage ? (
                     <button type="button" aria-label={`${l.label} lane settings`} aria-expanded={panel === l.col} className="ml-auto p-1 text-muted-foreground hover:text-foreground" onClick={() => setPanel(panel === l.col ? null : l.col)}>
                       <Icon name="SlidersHorizontal" className="size-3.5" />
