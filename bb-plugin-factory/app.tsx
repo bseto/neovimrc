@@ -749,21 +749,24 @@ function FloorView({ s, now, rpc, report, refetch }: { s: FactoryState; now: num
           {LANES.map((l) => {
             const items = l.col === "Shipping" ? [] : s.tickets.filter((t) => t.state === l.col && t.claim !== null);
             const agents = l.col === "Shipping" ? 1 : items.length;
-            const count = `${agents} ${l.noun}${agents === 1 ? "" : "s"}${l.col === "Shipping" ? ` · ${s.tickets.filter((t) => t.state === "Shipping" || (t.state === "Needs human" && t.needs?.from === "Shipping")).length} watched` : ""}`;
+            // Shipping says "1 · N watched": the full noun overflows a ~185px lane (F-69).
+            const count = l.col === "Shipping" ? `${agents} · ${s.tickets.filter((t) => t.state === "Shipping" || (t.state === "Needs human" && t.needs?.from === "Shipping")).length} watched` : `${agents} ${l.noun}${agents === 1 ? "" : "s"}`;
             return (
               <section key={l.col} aria-label={l.label} style={colAccent(l.col)} className="fx-col relative flex min-w-0 flex-col gap-2 border border-border bg-background/60 p-2">
                 <Corners />
-                <h3 className="flex flex-wrap items-center gap-x-2 px-1" style={{ color: "var(--cos-ac)" }}>
+                <h3 className="flex items-center gap-x-1.5 whitespace-nowrap px-1" style={{ color: "var(--cos-ac)" }}>
                   <span className="inline-block h-2.5 w-2.5 shrink-0" style={{ background: "var(--cos-ac)" }} />
-                  <span className="fx-title whitespace-nowrap text-base">{l.label}</span>
-                  <span className="whitespace-nowrap text-[11px] text-muted-foreground">{count}</span>
+                  <span className="fx-title text-base">{l.label}</span>
+                  <span className="text-[10px] text-muted-foreground">{count}</span>
+                </h3>
+                <div className="flex items-center px-1">
+                  <span className="fx-tag text-[11px] text-foreground">{l.stage ? chip(s.models.column[l.stage]) : "No model · holds slot"}</span>
                   {l.stage ? (
                     <button type="button" aria-label={`${l.label} lane settings`} aria-expanded={panel === l.col} className="ml-auto p-1 text-muted-foreground hover:text-foreground" onClick={() => setPanel(panel === l.col ? null : l.col)}>
                       <Icon name="SlidersHorizontal" className="size-3.5" />
                     </button>
                   ) : null}
-                </h3>
-                <div className="px-1"><span className="fx-tag text-[11px] text-foreground">{l.stage ? chip(s.models.column[l.stage]) : "No model · holds slot"}</span></div>
+                </div>
                 {l.stage && panel === l.col ? <ColumnPanel s={s} stage={l.stage} rpc={rpc} report={report} refetch={refetch} /> : null}
                 <div className="flex flex-col gap-3 p-1">
                   {l.col === "Shipping" ? <ShipperCard s={s} now={now} /> : items.length ? items.map((t) => <AgentCard key={t.id} t={t} s={s} now={now} col={l.col} />) : <span className="px-1 text-[11px] text-muted-foreground">No agents</span>}
