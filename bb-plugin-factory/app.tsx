@@ -100,6 +100,8 @@ const FX_CSS = `
 .fx .fx-label { font-family:var(--fx-mono); font-size:11px; font-weight:700; letter-spacing:.14em; text-transform:uppercase; }
 .fx .fx-count { font-family:var(--fx-mono); font-size:10px; background:#383b52; color:#c3c5d6; padding:1px 6px; }
 .fx .fx-title { font-family:var(--fx-head); font-weight:700; font-size:16px; line-height:1.15; }
+/* Board cards only: macOS ships DIN/Avenir Next Condensed, narrower than the Arial Narrow fallback, so titles fit 1-2 lines. */
+.fx .fx-title.fx-ctitle { font-family:"Barlow Condensed","DIN Condensed","Avenir Next Condensed",var(--fx-head); font-weight:600; font-size:15px; }
 .fx .fx-tag { border:1px solid #4a4d66; padding:0 5px; font-size:10px; color:#c3c5d6; }
 .fx .fx-bar { height:2px; background:#383b52; } .fx .fx-bar > i { display:block; height:100%; background:var(--cos-ac); }
 .fx .cos-card, .fx .fx-col { border-radius:0; }
@@ -325,7 +327,7 @@ function TicketCard({ t, s, now, act, openTicket }: { t: Ticket; s: FactoryState
           <span className="flex-1" />
           {t.jira ? <span className="fx-mono shrink-0 bg-secondary px-1.5 text-[10px]">{t.jira}</span> : null}
         </span>
-        <span className="fx-title w-full" style={{ color: "var(--cos-ac)" }}>{t.title}</span>
+        <span className="fx-title fx-ctitle w-full" style={{ color: "var(--cos-ac)" }}>{t.title}</span>
         {t.state === "Done" && !open ? null : (
           <span className="fx-mono text-[10px] text-muted-foreground" title="Last change">
             {t.claim ? `working ${ago(now - t.claim.since)}` : stampAt(t) === null ? "-" : `${t.state === "Ready" ? "Queued" : t.state === "Done" ? "Done" : "Changed"} ${ago(now - stampAt(t)!)}${t.state === "Ready" ? "" : " ago"}`}
