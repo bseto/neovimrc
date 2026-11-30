@@ -11,11 +11,11 @@ import {
   ACTIONS, chatTargets, activeCount, addBatch, DEFAULT_CHECK, isCode, MASKED, addOutput, addPlanTickets, docsProject, applyStall, archiveDue, NUDGE_GRACE_MS, type Probe, stallAction, stallDue, claim, decide, held, heartbeat, insideRoot, isFinal, makeSummary, markOutput, MOVE_TO, moveTicket, prioritize, startNow, DEFAULT_POOL, NEEDS_LIMIT, nextDispatches, nextPull, plannersDue, planOf, plannerBrief, PLAN_NOTE_LINES, isPlanner, settlePlans, OUTPUT_KINDS, proposePlan, askPlanner, answerWorker, setDrafts, editDraft, markReady, raiseNeeds, workerNeeds, REASONS, reject, setArchived,
   KINDS, serialStore, settle, STATES, startState, stationFor, submit, waitsOn,
   type Action, type BatchItem, type Board, type Evidence, type Kind, type Option, type Output, type Reason, type State, type Ticket,
-  recordChange, humanChat, proposeEdit, applyProposal, dismissProposal, bodyWithChecks,
+  recordChange, checkDesign, humanChat, proposeEdit, applyProposal, dismissProposal, bodyWithChecks,
 } from "./lib/factory.ts";
 import { assertReadOnlyGh, readPr, watchPr, type PrRead } from "./lib/shipping.ts";
 import { blockedBy, checkDeps, graphText, parseDeps } from "./lib/deps.ts";
-import { applySetting, chip, DEFAULT_MODELS, repoTagOf, resolve, STAGES, type ModelSettings, type Stage } from "./lib/models.ts";
+import { applySetting, chip, DEFAULT_MODELS, designOf, repoTagOf, resolve, STAGES, type ModelSettings, type Stage } from "./lib/models.ts";
 
 export type { Board, Evidence, ModelSettings, Output, Ticket };
 export type FactoryState = {
@@ -30,6 +30,8 @@ export type FactoryState = {
   models: ModelSettings;
   /** The Shipping agent: one read-only watcher, outside the pool. `since` is when it started; `polledAt` its last gh read. */
   shipper: { since: number; polledAt: number | null };
+  /** Design doc URL per repo tag (kv "designDocs"). */
+  designDocs: Record<string, string>;
 };
 
 export const rpcContract = defineRpcContract({
@@ -181,7 +183,7 @@ function line(t: Ticket, now: number, all: Ticket[] = []): string {
   return `${t.id.padEnd(5)} ${t.state.padEnd(11)} [${t.kind ?? "code"}] ${t.title}${t.jira ? ` (${t.jira})` : ""}${who}${why}${ship}${deps}`;
 }
 
-function detail(t: Ticket): string {
+export function detail(t: Ticket, docs: Record<string, string> = {}): string {
   const ev = t.evidence.map((e) => `  ${e.id} ${e.station} exit ${e.exitCode} \`${e.command}\` sha ${e.sha?.replace(/^(\w{8})\w*/, "$1") ?? "-"} thread ${e.threadId} log ${e.logPath}`);
   const n = t.needs;
   const needs = n
@@ -199,6 +201,7 @@ function detail(t: Ticket): string {
     `Kind: ${t.kind ?? "code"}`,
     `Repo: ${t.repo} (tag ${repoTagOf(t)}${t.projectTag ? `, project ${t.projectTag}` : ""})`,
     t.jira ? `Jira: ${t.jira}` : "",
+    designOf(t, docs) ? `Design: ${designOf(t, docs)}` : "",
     t.builderThreadId ? `Builder: ${t.builderThreadId}` : "",
     "",
     bodyWithChecks(t),
@@ -217,7 +220,7 @@ const usage = `Usage:
   bb factory list [--json]
   bb factory show <id> [--json]
   bb factory add <title> --repo <path> [--kind <${KINDS.join("|")}>] [--jira <KEY>] [--body <text>] [--project <tag>] [--depends F-3,F-4]
-  bb factory batch --item <json>...       add several Ready tickets at once, all or none; json {key,title,repo,kind?,body?,jira?,project?,dependsOn?:[key|F-id]}
+  bb factory batch --item <json>...       add several Ready tickets at once, all or none; json {key,title,repo,kind?,body?,jira?,project?,dependsOn?:[key|F-id],design?}
   bb factory graph [<id>]                  text tree of dependencies ([x] = Done); a blocked ticket never auto-starts
   bb factory models [<id>]                 read-only: model and effort per stage (column defaults, or resolved for one ticket)
   bb factory edit <id> [--title <text>] [--body <text>] [--repo <path>] [--jira <KEY>] [--depends <ids, "" clears>] [--acceptance <line>]... (all lines; one "" clears)  change a ticket no worker holds
@@ -233,10 +236,11 @@ const usage = `Usage:
   bb factory answer <id> --text "<answer>"  planner only: answer the worker; refused on a Needs human ticket
   bb factory output <id> <${OUTPUT_KINDS.join("|")}> [<link>] [--reason <text>]  worker: record what the ticket made
   bb factory plan <JIRA-KEY> --repo <path> [--body <text>]  add a Plan ticket; its planner thread (no pool slot) splits the Jira issue into items
-  bb factory draft <plan-id> --item <json>...  planner only: store drafts {key,title,kind,repo,project?,dependsOn?:[key|F-id],body} on its Plan ticket; body needs Goal, Steps, Acceptance checks; no line over 300 characters
-  bb factory propose <id> --item <json>...  planner: propose items {title,kind,repo,acceptance,key?,dependsOn?:[key|F-id]}; set key/dependsOn when order matters; no acceptance line over 300 characters; raises the one approval card
+  bb factory draft <plan-id> --item <json>...  planner only: store drafts {key,title,kind,repo,project?,dependsOn?:[key|F-id],design?,body} on its Plan ticket; body needs Goal, Steps, Acceptance checks; no line over 300 characters
+  bb factory propose <id> --item <json>...  planner: propose items {title,kind,repo,acceptance,key?,dependsOn?:[key|F-id],design?}; set key/dependsOn when order matters; no acceptance line over 300 characters; raises the one approval card
   bb factory move <id> --to <Plan|Ready|Dropped>  move a ticket no worker holds; --to Dropped also stops a held one
   bb factory priority <id> --first|--before <F-id>  change which Ready ticket starts first
+  bb factory design <repo-tag> [--set <https-url>]  show or set the project's design doc URL; --set: Foreman, CoS, or the planner of an open Plan ticket in that repo tag
   bb factory pool [<n>]                    show or set the pool size: max active workers (default ${DEFAULT_POOL})
   bb factory foreman                       show the Foreman (the plugin re-creates it when needed)
   bb factory note [--set "<text>"]         show or set the Foreman's handoff note (max ${NOTE_LINES} lines; injected in its next session)
@@ -245,6 +249,9 @@ const usage = `Usage:
 Only the Factory board, the Foreman or the CoS changes model and effort settings (RPC; no CLI command).
 Only the board, the Foreman and the Chief of Staff answer Needs human cards (decide), mark outputs final (mark), archive, move and reorder (priority) tickets. Workers are refused.
 Only the Factory board, the Foreman or the CoS reloads the plugin and clears the Foreman (RPC; the CLI refuses).
+
+design (on draft, propose, batch and propose-edit items): an https link to the ticket's section of the design doc (may end in #section).
+The ticket shows it as "Design:"; with none it shows the project's design doc URL.
 
 Ready tickets start by themselves (at most the pool size of active workers; set it with "bb factory pool <n>"; no new starts at ${NEEDS_LIMIT} Needs human cards).
 Verify starts after Build. Non-final outputs wait in Shipping (research tickets skip it); Done comes when all are final.`;
@@ -303,6 +310,7 @@ export default async function plugin(bb: BbPluginApi) {
   let foremanBrief = "";
   let lastBoard: Board = { nextId: 1, tickets: [] };
   let foremanNote = (await bb.storage.kv.get<Note>("foremanNote")) ?? null;
+  let designDocs = (await bb.storage.kv.get<Record<string, string>>("designDocs")) ?? {};
   const store = serialStore(bb.storage.kv, (b: Board) => {
     bb.realtime.publish(CHANGED, {});
     onBoard(b);
@@ -399,7 +407,7 @@ export default async function plugin(bb: BbPluginApi) {
       `The ticket below is your whole context. Run "bb factory show ${t.id}" for the latest copy.`,
       ...(station === "plan" ? [`${t.jira ? `Read Jira ${t.jira} (use any Jira tool you have; if you have none, raise a stuck card)` : "There is no Jira key: read the ticket body"}. Split it into items and run "bb factory propose ${t.id} --item <json>..." once.`] : []),
       "",
-      detail(t),
+      detail(t, designDocs),
     ].join("\n");
   }
 
@@ -426,7 +434,7 @@ export default async function plugin(bb: BbPluginApi) {
     if (reuse !== null) {
       archiveLater.delete(reuse);
       await bb.sdk.threads.unarchive({ threadId: reuse }).catch(() => {}); // archived after an earlier Verify pass
-      await say(reuse, `Rework for ${t.id}. You hold the build claim again.\n\n${detail(t)}`);
+      await say(reuse, `Rework for ${t.id}. You hold the build claim again.\n\n${detail(t, designDocs)}`);
       return reuse;
     }
     try {
@@ -466,7 +474,7 @@ export default async function plugin(bb: BbPluginApi) {
       "After approval, stay. The plugin archives you when all items are Done or Dropped.",
       `Keep a handoff note on the Plan ticket (max ${PLAN_NOTE_LINES} lines: decisions, open questions, item status) with "bb factory note ${t.id} --set <text>". The plugin asks for a fresh one before it clears your context.`,
       "",
-      detail(t),
+      detail(t, designDocs),
     ].join("\n");
     const thread = await spawnWorker(t, "plan", `${t.id} planner: ${t.title}`, prompt);
     await store.ticket(id, (x) => {
@@ -781,7 +789,7 @@ export default async function plugin(bb: BbPluginApi) {
       if (th) threads[threadId] = { status: th.archivedAt ? "archived" : th.status, title: th.title };
     }));
     const waits = Object.fromEntries(board.tickets.flatMap((t) => { const w = t.state === "Shipping" ? waitsOn(t) : null; return w ? [[t.id, w]] : []; }));
-    return { tickets: board.tickets, foremanThreadId: await getForeman(), leaseMs, threads, waits, limits: { pool, active: activeCount(board), needs: NEEDS_LIMIT }, nextPull: nextPull(board, pool), models, shipper: { since: SHIPPER_SINCE, polledAt: shipperPolledAt } };
+    return { tickets: board.tickets, foremanThreadId: await getForeman(), leaseMs, threads, waits, limits: { pool, active: activeCount(board), needs: NEEDS_LIMIT }, nextPull: nextPull(board, pool), models, shipper: { since: SHIPPER_SINCE, polledAt: shipperPolledAt }, designDocs };
   }
 
   {
@@ -973,6 +981,7 @@ export default async function plugin(bb: BbPluginApi) {
       { name: "unarchive", summary: "Foreman and Chief of Staff only: bring an Archived ticket back", usage: "bb factory unarchive <id>" },
       { name: "move", summary: "Foreman and Chief of Staff only: move a ticket no worker holds (Dropped also stops a held one)", usage: "bb factory move <id> --to <Plan|Ready|Dropped>" },
       { name: "priority", summary: "Foreman and Chief of Staff only: change the start order of Ready tickets", usage: "bb factory priority <id> --first|--before <F-id>" },
+      { name: "design", summary: "Show or set a project's design doc URL", usage: "bb factory design <repo-tag> [--set <https-url>]" },
       { name: "pool", summary: "Show or set the pool size (max active workers)", usage: "bb factory pool [<n>]" },
       { name: "foreman", summary: "Show the Foreman", usage: "bb factory foreman" },
       { name: "note", summary: "Show or set the Foreman's handoff note", usage: `bb factory note [<plan-id>] [--set "<text>"]` },
@@ -995,7 +1004,7 @@ export default async function plugin(bb: BbPluginApi) {
           case "show": {
             const t = (await store.read()).tickets.find((x) => x.id === id?.toUpperCase());
             if (t === undefined) return { exitCode: 1, stderr: `No ticket ${id}.` };
-            return ok(t, `${detail(t)}\n\nLog:\n${t.log.map((l) => `  ${new Date(l.at).toLocaleTimeString()} ${l.text}`).join("\n")}`);
+            return ok(t, `${detail(t, designDocs)}\n\nLog:\n${t.log.map((l) => `  ${new Date(l.at).toLocaleTimeString()} ${l.text}`).join("\n")}`);
           }
           case "add": {
             const f = flags(args, ["repo", "jira", "body", "kind", "project", "depends"]);
@@ -1100,6 +1109,19 @@ export default async function plugin(bb: BbPluginApi) {
             const by = await actor(ctx, "edit");
             const { t } = await editTicket(id, { ...Object.fromEntries(names.flatMap((n) => (f.all(n).length ? [[n, f.one(n)]] : []))), ...(f.all("depends").length ? { dependsOn: parseDeps(f.one("depends")) } : {}), ...(f.all("acceptance").length ? { acceptance: f.all("acceptance").filter((a) => a.trim() !== "") } : {}) }, by);
             return ok(t, `Edited ${line(t, now)}`);
+          }
+          case "design": {
+            if (!id) break;
+            const f = flags(args, ["set"]);
+            if (f.rest.length) break;
+            if (f.all("set").length === 0) return ok({ repoTag: id, url: designDocs[id] ?? null }, designDocs[id] ?? `No design doc for ${id}.`);
+            const url = checkDesign(f.one("set").trim());
+            // A planner may set only its own repo tag; anyone else must be the Foreman or the CoS.
+            if (!(await store.read()).tickets.some((t) => t.state === "Plan" && isPlanner(t, ctx.threadId) && repoTagOf(t) === id)) await actor(ctx, `set the design doc (or the planner of an open Plan ticket in ${id})`);
+            designDocs = { ...designDocs, [id]: url };
+            await bb.storage.kv.set("designDocs", designDocs);
+            bb.realtime.publish(CHANGED, {});
+            return ok({ repoTag: id, url }, `${id} design doc: ${url}`);
           }
           case "dispatch": {
             if (!id) break;

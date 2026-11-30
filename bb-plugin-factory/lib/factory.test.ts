@@ -844,3 +844,25 @@ test("nextPull: the Ready ticket dispatch starts next, or why none can", () => {
   const nh = (id: string) => mk(id, { state: "Needs human" });
   assert.deepEqual(pull([nh("F-6"), nh("F-7"), nh("F-8"), nh("F-9"), nh("F-10"), nh("F-11"), mk("F-1")], 50).why, "Waits: Needs human is full");
 });
+
+test("design: a draft and a propose item pass their https link to the new ticket; non-https is refused", () => {
+  const sec = "https://claude.ai/artifact/x#f-74";
+  const plan: Ticket = { ...ticket(), id: "F-1", state: "Plan", claim: null, plannerThreadId: "pl" };
+  const b: Board = { nextId: 10, tickets: [plan] };
+  const body = "## Goal\nA.\n## Steps\n1. A.\n## Acceptance checks\nTests pass.";
+  assert.throws(() => setDrafts(b, plan, "pl", [JSON.stringify({ key: "a", title: "A", kind: "code", repo: "/r", body, design: "http://x" })], 1), /Draft a: design must start with https:\/\//);
+  setDrafts(b, plan, "pl", [JSON.stringify({ key: "a", title: "A", kind: "code", repo: "/r", body, design: sec })], 1);
+  assert.throws(() => editDraft(b, plan, "a", { design: "ftp://x" }, 2, "board"), /https/);
+  markReady(b, plan, 2, "board");
+  assert.equal(b.tickets.find((t) => t.id === "F-10")!.design, sec);
+
+  const t = { ...ticket(), state: "Plan" as const };
+  claim(t, "p1", 0);
+  const item = (design: string) => JSON.stringify({ title: "X", kind: "code", repo: "/r", acceptance: "ok", design });
+  assert.throws(() => proposePlan(t, "p1", [item("www.x.com")], 1), /https/);
+  proposePlan(t, "p1", [item(sec)], 1);
+  decide(t, 0, 2);
+  const b2: Board = { nextId: 5, tickets: [t] };
+  addPlanTickets(b2, t, 2);
+  assert.equal(b2.tickets[1].design, sec);
+});

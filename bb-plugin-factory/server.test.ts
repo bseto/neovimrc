@@ -692,3 +692,26 @@ test("plan approval with a planner logs the actor and -> Plan with the tracked i
   assert.equal(log.at(-1), 'CoS chose "A" -> Plan (tracking F-2)');
   assert.ok(!log.some((l) => /human chose|decided /.test(l)));
 });
+
+test("design: set and read a project URL; workers and non-https refused; show prints the ticket link first, else the project URL", async () => {
+  const { run, kv, board } = await host();
+  const tag = "r"; // repo "/r" -> tag r
+  assert.match((await run(["design", tag], { threadId: "w" })).stdout ?? "", /No design doc for r/);
+  assert.match((await run(["design", tag, "--set", "https://doc"], { threadId: "w" })).stderr ?? "", /Refused: only the Factory board, the Foreman or the Chief of Staff/);
+  assert.match((await run(["design", tag, "--set", "http://doc"], { threadId: "fore" })).stderr ?? "", /must start with https:\/\//);
+  const set = await run(["design", tag, "--set", "https://doc"], { threadId: "fore" });
+  assert.equal(set.exitCode, 0, set.stderr);
+  assert.equal((await run(["design", tag], { threadId: "w" })).stdout, "https://doc");
+  assert.deepEqual(await kv.get("designDocs"), { r: "https://doc" });
+  assert.match((await run(["show", "F-1"], {})).stdout ?? "", /^Design: https:\/\/doc$/m);
+  // A planner of an open Plan ticket in that repo tag may set it; for another tag it is refused.
+  const b = await readBoard(kv);
+  b.tickets.push({ ...b.tickets[0], id: "F-2", state: "Plan", kind: "plan", claim: null, needs: null, plannerThreadId: "pl" });
+  b.tickets[0].design = "https://doc#f-1";
+  await kv.set("board", { ...b, nextId: 3 });
+  assert.equal((await run(["design", tag, "--set", "https://doc2"], { threadId: "pl" })).exitCode, 0);
+  assert.match((await run(["design", "other", "--set", "https://doc2"], { threadId: "pl" })).stderr ?? "", /Refused/);
+  assert.equal((await board()).design, "https://doc#f-1");
+  assert.match((await run(["show", "F-1"], {})).stdout ?? "", /^Design: https:\/\/doc#f-1$/m);
+  assert.match((await run(["show", "F-2"], {})).stdout ?? "", /^Design: https:\/\/doc2$/m);
+});

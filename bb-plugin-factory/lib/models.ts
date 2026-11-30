@@ -34,6 +34,8 @@ type Tagged = { repo: string; repoTag?: string; projectTag?: string; models?: St
 
 /** A ticket's repo tag: the one set on it, else the folder name of its repo path. */
 export const repoTagOf = (t: Pick<Tagged, "repo" | "repoTag">) => t.repoTag || (t.repo.split("/").filter(Boolean).at(-1) ?? t.repo);
+/** The ticket's design doc link: its own section link, else the project (repo tag) URL, else null. */
+export const designOf = (t: Pick<Tagged, "repo" | "repoTag"> & { design?: string }, docs: Record<string, string> | undefined) => t.design || docs?.[repoTagOf(t)] || null;
 export const projectKey = (repoTag: string, projectTag: string) => `${repoTag}/${projectTag}`;
 
 export function resolve(cfg: ModelSettings, t: Tagged, stage: Stage): Resolved {

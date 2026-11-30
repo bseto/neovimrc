@@ -49,6 +49,8 @@ export type Ticket = {
   repoTag?: string;
   /** Optional sub-tag of the repo, e.g. backfill-v2. */
   projectTag?: string;
+  /** Link to this ticket's section of the project design doc (https, may end in #section). Missing: the project URL. */
+  design?: string;
   /** Per-stage model and effort overrides. They win over project, repo and column defaults. */
   models?: import("./models.ts").Stages;
   projectId: string;
@@ -91,20 +93,20 @@ export type Ticket = {
   verify?: { version: number; at: number; verdict?: "passed" | "rejected" };
 };
 export type ChangeBy = "board" | "Foreman" | "CoS" | "planner" | "worker" | "human" | "foreman"; // "human" and "foreman": entries stored before F-63
-export type ChangeField = "title" | "description" | "acceptance" | "dependsOn" | "models";
+export type ChangeField = "title" | "description" | "acceptance" | "dependsOn" | "models" | "design";
 export type Change = { at: number; by: ChangeBy; field: ChangeField; before: string; after: string; approvedBy?: string };
 /** Adds a history entry; no entry when nothing changed. */
 export function recordChange(t: Ticket, by: ChangeBy, field: ChangeField, before: string, after: string, now: number, approvedBy?: string): void {
   if (before !== after) (t.history ??= []).push({ at: now, by, field, before, after, ...(approvedBy ? { approvedBy } : {}) });
 }
 /** One ticket's part of a planner proposal: only the fields it sets change. */
-export type ProposalPart = { id: string; title?: string; body?: string; acceptance?: string[]; dependsOn?: string[] };
+export type ProposalPart = { id: string; title?: string; body?: string; acceptance?: string[]; dependsOn?: string[]; design?: string };
 export type Proposal = { id: string; at: number; note: string; parts: ProposalPart[] };
 /** `key` names the item for other items' dependsOn; dependsOn holds keys of this plan or existing F-ids. */
-export type PlanItem = { title: string; kind: Kind; repo: string; acceptance: string; key?: string; dependsOn?: string[] };
+export type PlanItem = { title: string; kind: Kind; repo: string; acceptance: string; key?: string; dependsOn?: string[]; design?: string };
 export const ITEM_KINDS = KINDS;
 /** A draft item on a Plan ticket. `body` is the plan text (PLAN_HEADINGS); `project` becomes the ticket's projectTag. */
-export type Draft = { key: string; title: string; kind: Kind; repo: string; project?: string; dependsOn?: string[]; body: string };
+export type Draft = { key: string; title: string; kind: Kind; repo: string; project?: string; dependsOn?: string[]; body: string; design?: string };
 export type Board = { nextId: number; tickets: Ticket[] };
 export const OUTPUT_KINDS = ["pr", "report", "doc", "commit", "jira", "none"] as const;
 export type OutputKind = (typeof OUTPUT_KINDS)[number];
@@ -287,7 +289,7 @@ export function proposePlan(t: Ticket, threadId: string | undefined, raw: string
     if (!item.repo.startsWith("/")) throw new Error(`Item ${i + 1}: repo must be an absolute path.`);
     checkLines(`Item ${i + 1}`, item.acceptance);
     const deps = Array.isArray(o.dependsOn) ? o.dependsOn.filter((d): d is string => typeof d === "string" && d.trim() !== "").map((d) => d.trim()) : [];
-    return { ...item, ...(f("key") ? { key: f("key") } : {}), ...(deps.length ? { dependsOn: deps } : {}) };
+    return { ...item, ...(f("key") ? { key: f("key") } : {}), ...(deps.length ? { dependsOn: deps } : {}), ...(f("design") ? { design: checkDesign(f("design")) } : {}) };
   });
   addBatch({ nextId: b.nextId, tickets: [...b.tickets] }, planBatch(t, items), t.projectId, now); // dry run on a copy: unknown key or cycle throws here
   t.plan = items;
@@ -302,6 +304,12 @@ export function proposePlan(t: Ticket, threadId: string | undefined, raw: string
     ],
   }, now);
   return items;
+}
+
+/** A design doc link must be an https URL; it may end in #section. Returns the URL. */
+export function checkDesign(url: string, what = "The design doc URL"): string {
+  if (!/^https:\/\/\S+$/.test(url)) throw new Error(`${what} must start with https:// (got "${url}").`);
+  return url;
 }
 
 /** Plan text headings a draft body must have (as "## Goal", "**Goal**" or "Goal:"). Files and Out of scope are optional. */
@@ -325,6 +333,7 @@ export function checkDrafts(b: Board, plan: Ticket, drafts: Draft[]): void {
     const miss = missingHeadings(d.body ?? "");
     if (miss.length) throw new Error(`Draft ${d.key}: the plan text needs the heading${miss.length > 1 ? "s" : ""} ${miss.join(", ")}.`);
     checkLines(`Draft ${d.key}`, d.body ?? "");
+    if (d.design) checkDesign(d.design, `Draft ${d.key}: design`);
   }
   addBatch({ nextId: b.nextId, tickets: [...b.tickets] }, draftBatch(plan, drafts), plan.projectId, 0); // dry run on a copy: duplicate key, unknown dep or cycle throws
 }
@@ -338,7 +347,7 @@ export function setDrafts(b: Board, plan: Ticket, threadId: string | undefined, 
     try { o = JSON.parse(r); } catch { throw new Error(`Item ${i + 1} is not valid JSON.`); }
     const f = (k: string) => (typeof o[k] === "string" ? (o[k] as string).trim() : "");
     const deps = Array.isArray(o.dependsOn) ? o.dependsOn.filter((d): d is string => typeof d === "string" && d.trim() !== "").map((d) => d.trim()) : [];
-    return { key: f("key"), title: f("title"), kind: f("kind") as Kind, repo: f("repo"), ...(f("project") ? { project: f("project") } : {}), ...(deps.length ? { dependsOn: deps } : {}), body: typeof o.body === "string" ? o.body : "" };
+    return { key: f("key"), title: f("title"), kind: f("kind") as Kind, repo: f("repo"), ...(f("project") ? { project: f("project") } : {}), ...(deps.length ? { dependsOn: deps } : {}), ...(f("design") ? { design: f("design") } : {}), body: typeof o.body === "string" ? o.body : "" };
   });
   checkDrafts(b, plan, drafts);
   plan.drafts = drafts;
@@ -372,7 +381,7 @@ export function markReady(b: Board, plan: Ticket, now: number, by: string): stri
 }
 
 const draftBatch = (t: Ticket, drafts: Draft[]): BatchItem[] =>
-  drafts.map((d) => ({ key: d.key, title: d.title, repo: d.repo, kind: d.kind, jira: t.jira, dependsOn: d.dependsOn, ...planParts(d.body), planId: t.id, ...(d.project ? { projectTag: d.project } : {}) }));
+  drafts.map((d) => ({ key: d.key, title: d.title, repo: d.repo, kind: d.kind, jira: t.jira, dependsOn: d.dependsOn, ...planParts(d.body), planId: t.id, ...(d.project ? { projectTag: d.project } : {}), ...(d.design ? { design: d.design } : {}) }));
 
 /** The board, the Foreman or the CoS picks an option. Back to the paused state keeps the claim; anything else frees it. The caller logs the choice. */
 export function decide(t: Ticket, index: number, now: number): Option {
@@ -753,7 +762,7 @@ export function serialStore(kv: { get<T>(k: string): Promise<T | undefined>; set
 
 /** Plan items as batch items. An item without a key gets its 1-based number as key. */
 const planBatch = (t: Ticket, items: PlanItem[]): BatchItem[] =>
-  items.map((x, i) => ({ key: x.key ?? `${i + 1}`, title: x.title, repo: x.repo, kind: x.kind, jira: t.jira, dependsOn: x.dependsOn, ...planParts(x.acceptance), planId: t.id }));
+  items.map((x, i) => ({ key: x.key ?? `${i + 1}`, title: x.title, repo: x.repo, kind: x.kind, jira: t.jira, dependsOn: x.dependsOn, ...planParts(x.acceptance), planId: t.id, ...(x.design ? { design: x.design } : {}) }));
 
 /** Approved plan: all items and their dependsOn become Ready tickets in one addBatch. With a planner the Plan ticket stays in Plan and tracks them; else it is Done (decide moved it). */
 export function addPlanTickets(b: Board, t: Ticket, now: number): string[] {
@@ -766,7 +775,7 @@ export function addPlanTickets(b: Board, t: Ticket, now: number): string[] {
 }
 
 /** One item of a batch add. `key` is a local name other items use in dependsOn before ids exist; F-ids point at existing tickets. */
-export type BatchItem = { key: string; title: string; repo: string; kind?: Kind; body?: string; jira?: string | null; projectTag?: string; dependsOn?: string[]; acceptance?: string[]; planId?: string };
+export type BatchItem = { key: string; title: string; repo: string; kind?: Kind; body?: string; jira?: string | null; projectTag?: string; dependsOn?: string[]; acceptance?: string[]; planId?: string; design?: string };
 
 /** Adds all items as Ready tickets, or none: any bad item or cycle throws before the board changes. Returns key -> id. */
 export function addBatch(b: Board, items: BatchItem[], projectId: string, now: number): Record<string, string> {
@@ -778,6 +787,7 @@ export function addBatch(b: Board, items: BatchItem[], projectId: string, now: n
     if (key in ids) throw new Error(`Item ${i + 1}: key "${key}" is used twice.`);
     if (!x.title?.trim()) throw new Error(`Item ${key} needs a title.`);
     if (x.kind !== undefined && !KINDS.includes(x.kind)) throw new Error(`Item ${key}: kind must be one of ${KINDS.join(", ")}.`);
+    if (x.design) checkDesign(x.design, `Item ${key}: design`);
     ids[key] = `F-${b.nextId + i}`;
   });
   const deps = (x: BatchItem) => parseDeps((x.dependsOn ?? []).map((d) => ids[d.trim()] ?? d));
@@ -786,7 +796,7 @@ export function addBatch(b: Board, items: BatchItem[], projectId: string, now: n
   for (const x of items) {
     b.tickets.push({
       id: ids[x.key.trim()], title: x.title.trim(), kind: x.kind ?? "code", body: x.body ?? "", jira: x.jira || null, repo: x.repo, ...(x.projectTag ? { projectTag: x.projectTag } : {}),
-      ...(x.acceptance?.length ? { acceptance: x.acceptance } : {}), ...(x.planId ? { planId: x.planId } : {}),
+      ...(x.acceptance?.length ? { acceptance: x.acceptance } : {}), ...(x.planId ? { planId: x.planId } : {}), ...(x.design ? { design: x.design } : {}),
       dependsOn: deps(x), projectId, state: startState(x.kind), claim: null, builderThreadId: null, rework: false, attempts: 0, handoff: "", summary: null, evidence: [], needs: null, outputs: [],
       log: [{ at: now, text: "added in a batch" }],
     });
@@ -815,8 +825,8 @@ export function humanChat(b: Board, id: string, to: "worker" | "planner", text: 
 }
 
 // Planner edit proposals. The planner proposes; the board, the Foreman or the CoS applies (all parts or none) or dismisses.
-const PART_FIELDS = ["title", "body", "acceptance", "dependsOn"] as const;
-const PART_CHANGE = { title: "title", body: "description", acceptance: "acceptance", dependsOn: "dependsOn" } as const;
+const PART_FIELDS = ["title", "body", "acceptance", "dependsOn", "design"] as const;
+const PART_CHANGE = { title: "title", body: "description", acceptance: "acceptance", dependsOn: "dependsOn", design: "design" } as const;
 const asLines = (v: unknown) => (Array.isArray(v) ? v.join("\n") : String(v ?? ""));
 /** Tickets of plan `p`: its items, tickets made from it, and the plan itself. */
 const inPlan = (p: Ticket, t: Ticket) => t.id === p.id || t.planId === p.id || (p.items?.includes(t.id) ?? false);
@@ -836,6 +846,7 @@ export function proposeEdit(b: Board, threadId: string | undefined, rawParts: st
     if (typeof o.body === "string") part.body = o.body;
     if (Array.isArray(o.acceptance)) part.acceptance = o.acceptance.map((a) => String(a).trim()).filter(Boolean);
     if (o.dependsOn !== undefined) part.dependsOn = parseDeps(o.dependsOn as string[]);
+    if (typeof o.design === "string") part.design = checkDesign(o.design.trim(), `Refused: ${t.id}: design`);
     if (part.title === "") throw new Error(`Refused: ${t.id}: the title cannot be empty.`);
     if (PART_FIELDS.every((k) => part[k] === undefined || asLines(part[k]) === asLines(t[k]))) throw new Error(`Refused: the part for ${t.id} changes nothing.`);
     return part;

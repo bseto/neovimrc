@@ -12,7 +12,7 @@ import { Input } from "@/components/ui/input";
 import { cn } from "@/lib/utils";
 import { archivedFrom, artifactIndex, criteriaVersion, stampAt, toDo } from "./lib/stamp";
 import { blockedBy } from "./lib/deps";
-import { chip, EFFORTS, MODELS, modelLabel, projectKey, repoTagOf, resolve, STAGE_LABEL, STAGES } from "./lib/models";
+import { chip, designOf, EFFORTS, MODELS, modelLabel, projectKey, repoTagOf, resolve, STAGE_LABEL, STAGES } from "./lib/models";
 import type { Stage } from "./lib/models";
 import { clampBox, defaultBox, MIN_H, MIN_W, parseBox } from "./lib/chatbox";
 import type { Box } from "./lib/chatbox";
@@ -797,7 +797,7 @@ const WIN_SELECT = "min-h-9 w-full border border-input bg-background px-2 text-x
 
 /** The large ticket window (a full-screen sheet on a phone). Left: details, model per stage, same-plan tickets. Right: agent panel (later tickets). */
 const BY_VAR: Record<ChangeBy, string> = { board: "needs", CoS: "needs", human: "needs", planner: "plan", worker: "build", Foreman: "verify", foreman: "verify" };
-const FIELD_LABEL: Record<ChangeField, string> = { title: "Title", description: "Description", acceptance: "Criteria", dependsOn: "Depends on", models: "Model" };
+const FIELD_LABEL: Record<ChangeField, string> = { title: "Title", description: "Description", acceptance: "Criteria", dependsOn: "Depends on", models: "Model", design: "Design doc" };
 const when = (at: number) => new Date(at).toLocaleString([], { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
 
 /** The criteria version Verify checked, next to its verdict; flags criteria that changed after it started. */
@@ -864,7 +864,7 @@ function StickyTimeline({ threadId }: { threadId: string }) {
 
 const DRAFT_ASK = "Draft the items for this plan now with `bb factory draft`. I will review them on the board.";
 const PROMPTS = ["Split this into smaller tickets", "Why this approach?", "Tighten the acceptance criteria"];
-const PART_LABEL = { title: "title", body: "description", acceptance: "criteria", dependsOn: "depends on" } as const;
+const PART_LABEL = { title: "title", body: "description", acceptance: "criteria", dependsOn: "depends on", design: "design doc" } as const;
 const lines = (v: unknown) => (Array.isArray(v) ? v : String(v ?? "").split("\n")).filter((x) => x !== "");
 
 /** A planner's edit proposal: a diff per ticket (siblings too). Apply changes all parts or none; the server refuses a cycle or a held ticket. */
@@ -1002,6 +1002,7 @@ function TicketWindow({ s, id, act, rpc, report, refetch, compact, open, items, 
   const plan = s.tickets.find((p) => p.id === t.planId) ?? s.tickets.find((p) => p.items?.includes(t.id));
   const siblings = plan ? s.tickets.filter((x) => x.planId === plan.id || plan.items?.includes(x.id)) : [];
   const blocked = blockedBy(t, s.tickets);
+  const design = designOf(t, s.designDocs);
   const ready = t.state === "Ready";
   const canEdit = t.claim === null && (ready || t.state === "Needs human" || (t.parked === true && t.state !== "Done" && t.state !== "Archived" && t.state !== "Dropped"));
   const call = (p: Promise<unknown>) => void p.then(refetch, report);
@@ -1025,6 +1026,7 @@ function TicketWindow({ s, id, act, rpc, report, refetch, compact, open, items, 
                 {t.projectTag ? <span className="border-l border-input bg-muted px-1.5 py-0.5">{t.projectTag}</span> : null}
               </span>
               {t.state === "Plan" && (t.drafts?.length || t.items?.length) ? <button type="button" className="border px-1.5 py-0.5 font-semibold hover:bg-state-hover" style={{ borderColor: "var(--fx-plan)", color: "var(--fx-plan)" }} onClick={() => items(t.id)}>Items · {t.drafts?.length ?? 0} draft{t.drafts?.length === 1 ? "" : "s"}</button> : null}
+              {design ? <a href={design} target="_blank" rel="noreferrer" title={design} className="border border-input px-1.5 py-0.5 font-semibold hover:bg-state-hover hover:underline">Design doc ↗</a> : null}
               {plan ? <span className="text-muted-foreground">Planned in <button type="button" className="hover:underline" style={{ color: "var(--fx-plan)" }} onClick={() => open(plan.id)}>{plan.id} · {plan.title}</button></span> : null}
             </div>
             <h2 className="text-2xl font-bold leading-tight md:text-3xl" style={{ fontFamily: "var(--fx-head)", color: "var(--cos-ac)" }}>{t.title}</h2>
