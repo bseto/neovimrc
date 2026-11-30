@@ -69,6 +69,8 @@ export type Ticket = {
   plannerThreadId?: string | null;
   /** Plan ticket: the ids its approved plan added. All Done or Dropped -> the Plan ticket is Done. */
   items?: string[];
+  /** Plan ticket: the planner's handoff note (max PLAN_NOTE_LINES lines), injected after each context clear. */
+  plannerNote?: { text: string; at: number } | null;
   handoff: string;
   summary: Summary | null;
   evidence: Evidence[];
@@ -392,6 +394,27 @@ export const isPlanner = (t: Ticket, threadId: string | undefined) => threadId !
 /** Plan tickets that need a planner thread now. Planners are outside the pool and never claimed. */
 export const plannersDue = (b: Board) =>
   b.tickets.filter((t) => t.state === "Plan" && !t.plannerThreadId && t.claim === null && !held(t) && blockedBy(t, b.tickets).length === 0).map((t) => t.id);
+
+export const PLAN_NOTE_LINES = 15;
+const OVER = ["Done", "Dropped", "Archived"];
+
+/** The open Plan ticket (with a planner) that tracks item `id`, or null. A plan whose items are all over is settling, not handed off. */
+export function planOf(b: Board, id: string): Ticket | null {
+  const p = b.tickets.find((t) => t.state === "Plan" && t.plannerThreadId && t.items?.includes(id));
+  const over = (x: string) => OVER.includes(b.tickets.find((t) => t.id === x)?.state ?? "Done");
+  return p && !p.items!.every(over) ? p : null;
+}
+
+/** What a planner gets after a context clear: its note, the item states and the plan text of open items. */
+export function plannerBrief(p: Ticket, tickets: Ticket[]): string {
+  const items = (p.items ?? []).map((id) => tickets.find((t) => t.id === id)).filter((t): t is Ticket => !!t);
+  return [
+    `# You are the factory planner for Plan ticket ${p.id}: ${p.title}`,
+    p.plannerNote ? `# Handoff note from your last session (${new Date(p.plannerNote.at).toLocaleString()})\n${p.plannerNote.text}` : "# Handoff note: none yet",
+    `# Items\n${items.map((t) => `${t.id} [${t.state}] ${t.title}`).join("\n") || "none yet"}`,
+    ...items.filter((t) => !OVER.includes(t.state)).map((t) => `# Plan text of ${t.id}: ${t.title}\n${t.body}`),
+  ].join("\n\n");
+}
 
 /** A Plan ticket whose items are all Done or Dropped (or archived) moves to Done. Returns the ids it moved. */
 export function settlePlans(b: Board, now: number): string[] {

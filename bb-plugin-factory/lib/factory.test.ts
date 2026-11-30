@@ -4,7 +4,7 @@ import { mkdtemp, mkdir, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { artifactIndex, stampAt, toDo } from "./stamp.ts";
-import { activeCount, addBatch, addOutput, addPlanTickets, ticketKey, TICKET_MAX_BYTES, MASKED, applyStall, archiveDue, proposePlan, startState, claim, decide, DROP, insideRoot, makeSummary, markOutput, moveTicket, nextDispatches, plannersDue, settlePlans, prioritize, raiseNeeds, workerNeeds, reject, serialStore, setArchived, settle, stallAction, stallDue, heartbeat, NUDGE_GRACE_MS, submit, waitsOn, type Board, type Ticket } from "./factory.ts";
+import { activeCount, addBatch, addOutput, addPlanTickets, ticketKey, TICKET_MAX_BYTES, MASKED, applyStall, archiveDue, proposePlan, startState, claim, decide, DROP, insideRoot, makeSummary, markOutput, moveTicket, nextDispatches, plannersDue, planOf, plannerBrief, settlePlans, prioritize, raiseNeeds, workerNeeds, reject, serialStore, setArchived, settle, stallAction, stallDue, heartbeat, NUDGE_GRACE_MS, submit, waitsOn, type Board, type Ticket } from "./factory.ts";
 
 const ticket = (): Ticket => ({
   id: "F-1", title: "t", body: "", jira: null, repo: "/r", projectId: "p", state: "Ready", claim: null,
@@ -591,6 +591,25 @@ test("planner: the Plan ticket moves to Done when all items are Done or Dropped"
   assert.equal(plan.state, "Done");
   assert.ok(archiveDue(plan.state)); // the server archives the planner thread (archiveWorkers includes plannerThreadId)
   assert.deepEqual(settlePlans({ nextId: 2, tickets: [{ ...ticket(), state: "Plan" }] }, 3), []); // no items yet: stays
+});
+
+test("planner handoff: planOf finds the open plan of an item; plannerBrief has the note, item states and open plan texts", () => {
+  const plan: Ticket = { ...ticket(), id: "F-1", title: "Big", state: "Plan", plannerThreadId: "pl", items: ["F-2", "F-3"], plannerNote: { text: "chose A", at: 0 } };
+  const a: Ticket = { ...ticket(), id: "F-2", title: "API", state: "Done", body: "Goal: api" };
+  const c: Ticket = { ...ticket(), id: "F-3", title: "UI", state: "Build", body: "Goal: ui" };
+  const b: Board = { nextId: 4, tickets: [plan, a, c] };
+  assert.equal(planOf(b, "F-2")?.id, "F-1");
+  assert.equal(planOf(b, "F-1"), null); // not an item
+  const brief = plannerBrief(plan, b.tickets);
+  assert.match(brief, /chose A/);
+  assert.match(brief, /F-2 \[Done\] API/);
+  assert.match(brief, /F-3 \[Build\] UI/);
+  assert.match(brief, /Goal: ui/);
+  assert.doesNotMatch(brief, /Goal: api/); // Done items have no plan text
+  c.state = "Dropped";
+  assert.equal(planOf(b, "F-2"), null); // all items over: the plan settles, no handoff
+  plan.plannerNote = null;
+  assert.match(plannerBrief(plan, b.tickets), /Handoff note: none yet/);
 });
 
 test("toDo: the body's To do line, else its first sentence", () => {

@@ -234,6 +234,48 @@ test("handoff and reload are human-only; handoff waits for the note, then clears
   assert.equal((await run(["note"], {})).stdout, "watch F-2");
 });
 
+test("planner handoff: a large planner is asked for a note; the clear waits for it; the brief comes back", async () => {
+  const sent: string[] = [];
+  const clears: number[] = [];
+  let noteAt = 0;
+  let run: ReturnType<typeof createFakePluginHost>["harness"]["behavior"]["runCli"];
+  const { bb, harness } = createFakePluginHost({
+    pluginId: "factory",
+    sdk: {
+      threads: {
+        // The fake planner saves its note 300 ms after the ask, so a clear that does not wait comes first.
+        send: async ({ threadId }: { threadId: string }) => {
+          sent.push(threadId);
+          if (threadId === "pl") setTimeout(() => void run(["note", "F-1", "--set", "chose A\nF-2 next"], { threadId: "pl" }).then(() => (noteAt = Date.now())), 300);
+          return {};
+        },
+        get: async () => ({ archivedAt: null, status: "idle" }),
+        context: async () => ({ usage: { usedTokens: 90, modelContextWindow: 100 } }),
+        clearContext: async () => (clears.push(Date.now()), {}),
+      },
+    },
+  });
+  const base = { jira: null, repo: "/r", projectId: "p", builderThreadId: null, rework: false, attempts: 0, handoff: "", summary: null, evidence: [], needs: null, outputs: [], log: [] };
+  const plan: Ticket = { ...base, id: "F-1", title: "Big", body: "", state: "Plan", claim: null, plannerThreadId: "pl", items: ["F-2"] };
+  const item: Ticket = { ...base, id: "F-2", title: "API", body: "Goal: api", state: "Build", claim: { station: "build", threadId: "w", since: 0, heartbeatAt: Date.now(), nudgedAt: null } };
+  await bb.storage.kv.set("board", { nextId: 3, tickets: [plan, item] } satisfies Board);
+  await bb.storage.kv.set("foremanThreadId", "fore");
+  await plugin(bb);
+  run = harness.behavior.runCli;
+  assert.match((await run(["note", "F-1", "--set", "x"], { threadId: "w" })).stderr ?? "", /only its planner/);
+  assert.match((await run(["note", "F-1", "--set", Array(16).fill("x").join("\n")], { threadId: "pl" })).stderr ?? "", /more than 15 lines/);
+  await harness.behavior.emitThreadEvent("thread.idle", { thread: { id: "pl" } } as never);
+  assert.ok(sent.includes("pl"));
+  assert.equal(clears.length, 1);
+  assert.ok(noteAt > 0 && clears[0] >= noteAt, "the clear came before the note");
+  assert.equal((await run(["note", "F-1"], {})).stdout, "chose A\nF-2 next");
+  const brief = harness.inspection.registrations.instructionProvider!({ threadId: "pl" } as never) as string;
+  assert.match(brief, /chose A/);
+  assert.match(brief, /F-2 \[Build\] API/);
+  assert.match(brief, /Goal: api/);
+  assert.match((await readBoard(bb.storage.kv)).tickets[0].log.at(-1)?.text ?? "", /planner context cleared \(the thread is large\)/);
+});
+
 test("models: add --project tags the ticket; settings change only through the board RPC; the CLI reads", async () => {
   const { harness, run, bb } = await host();
   const added = await run(["add", "x", "--repo", "/tmp", "--project", "backfill-v2", "--json"], { projectId: "p" });

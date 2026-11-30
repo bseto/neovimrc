@@ -8,7 +8,7 @@ import { basename, dirname, isAbsolute, join } from "node:path";
 import { defineRpcContract, type BbPluginApi, type ExperimentalPluginRpcHandlerContext } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import {
-  ACTIONS, activeCount, addBatch, DEFAULT_CHECK, isCode, MASKED, addOutput, addPlanTickets, docsProject, applyStall, archiveDue, NUDGE_GRACE_MS, type Probe, stallAction, stallDue, claim, decide, held, heartbeat, insideRoot, isFinal, makeSummary, markOutput, MOVE_TO, moveTicket, prioritize, DEFAULT_POOL, NEEDS_LIMIT, nextDispatches, plannersDue, settlePlans, OUTPUT_KINDS, proposePlan, raiseNeeds, workerNeeds, REASONS, reject, setArchived,
+  ACTIONS, activeCount, addBatch, DEFAULT_CHECK, isCode, MASKED, addOutput, addPlanTickets, docsProject, applyStall, archiveDue, NUDGE_GRACE_MS, type Probe, stallAction, stallDue, claim, decide, held, heartbeat, insideRoot, isFinal, makeSummary, markOutput, MOVE_TO, moveTicket, prioritize, DEFAULT_POOL, NEEDS_LIMIT, nextDispatches, plannersDue, planOf, plannerBrief, PLAN_NOTE_LINES, isPlanner, settlePlans, OUTPUT_KINDS, proposePlan, raiseNeeds, workerNeeds, REASONS, reject, setArchived,
   KINDS, serialStore, settle, STATES, startState, stationFor, submit, waitsOn,
   type Action, type BatchItem, type Board, type Evidence, type Kind, type Option, type Output, type Reason, type State, type Ticket,
 } from "./lib/factory.ts";
@@ -213,6 +213,7 @@ const usage = `Usage:
   bb factory pool [<n>]                    show or set the pool size: max active workers (default ${DEFAULT_POOL})
   bb factory foreman                       show the Foreman (the plugin re-creates it when needed)
   bb factory note [--set "<text>"]         show or set the Foreman's handoff note (max ${NOTE_LINES} lines; injected in its next session)
+  bb factory note <plan-id> [--set "<text>"]  planner: show or set the Plan ticket's handoff note (max ${PLAN_NOTE_LINES} lines)
 
 Only the human changes model and effort settings, on the Factory board.
 Only the board, the Foreman and the Chief of Staff answer Needs human cards (decide), mark outputs final (mark), archive, move and reorder (priority) tickets. Workers are refused.
@@ -268,6 +269,7 @@ export default async function plugin(bb: BbPluginApi) {
   let holders = new Set<string>();
   const prev = new Map<string, State>(); // last seen state per ticket, to spot transitions
   let foremanBrief = "";
+  let lastBoard: Board = { nextId: 1, tickets: [] };
   let foremanNote = (await bb.storage.kv.get<Note>("foremanNote")) ?? null;
   const store = serialStore(bb.storage.kv, (b: Board) => {
     bb.realtime.publish(CHANGED, {});
@@ -294,6 +296,7 @@ export default async function plugin(bb: BbPluginApi) {
   function onBoard(b: Board) {
     holders = new Set(b.tickets.flatMap((t) => (t.claim ? [t.claim.threadId] : [])));
     foremanBrief = briefOf(b);
+    lastBoard = b;
     for (const t of b.tickets) {
       const was = prev.get(t.id);
       prev.set(t.id, t.state);
@@ -301,6 +304,8 @@ export default async function plugin(bb: BbPluginApi) {
       if (t.state === "Needs human") tell(`${t.id} Needs human (${t.needs?.kind}): ${t.needs?.ask}`);
       else if (t.state === "Shipping") tell(`${t.id} Shipping, waits on ${waitsOn(t)}.`);
       else if (t.state === "Done" || t.state === "Dropped") tell(`${t.id} ${t.state}.`);
+      const plan = t.state === "Done" ? planOf(b, t.id) : null;
+      if (plan) void handoffPlanner(plan.id, `item ${t.id} is Done`).catch((e) => bb.log.warn(`planner handoff ${plan.id}: ${errText(e)}`));
       if (archiveDue(t.state)) void archiveWorkers(t);
     }
     if (settlePlans(structuredClone(b), 0).length) void store.write((x) => settlePlans(x, Date.now()));
@@ -427,6 +432,7 @@ export default async function plugin(bb: BbPluginApi) {
       "You hold no claim and no pool slot. Do not write code.",
       `${t.jira ? `Read Jira ${t.jira} (use any Jira tool you have; if you have none, raise a stuck card)` : "There is no Jira key: read the ticket body"}. Split it into items and run "bb factory propose ${t.id} --item <json>..." once.`,
       "After approval, stay. The plugin archives you when all items are Done or Dropped.",
+      `Keep a handoff note on the Plan ticket (max ${PLAN_NOTE_LINES} lines: decisions, open questions, item status) with "bb factory note ${t.id} --set <text>". The plugin asks for a fresh one before it clears your context.`,
       "",
       detail(t),
     ].join("\n");
@@ -597,23 +603,48 @@ export default async function plugin(bb: BbPluginApi) {
     return id;
   }
   bb.agents.contributeInstructions(({ threadId }) => {
+    const plan = lastBoard.tickets.find((t) => isPlanner(t, threadId) && t.state === "Plan");
+    if (plan) return plannerBrief(plan, lastBoard.tickets);
     if (threadId !== foremanId) return null;
     return [foremanBrief, foremanNote ? `# Handoff note from your last session (${new Date(foremanNote.at).toLocaleString()})\n${foremanNote.text}` : ""].filter(Boolean).join("\n\n") || null;
   });
 
+  /** Sends `ask`, then waits until `savedAt` is after the send and the thread is idle. Throws after 2 min; the caller then does not clear. */
+  async function waitForNote(threadId: string, who: string, ask: string, savedAt: () => Promise<number>) {
+    const start = Date.now();
+    await say(threadId, ask);
+    for (;;) {
+      const saved = (await savedAt()) >= start;
+      const { status } = await bb.sdk.threads.get({ threadId });
+      if (saved && (status === "idle" || status === "error")) return;
+      if (Date.now() - start > HANDOFF_MS) throw new Error(`${who} did not ${saved ? "go idle" : "save a note"} within 2 min. Its context was not cleared.`);
+      await new Promise((r) => setTimeout(r, 2000));
+    }
+  }
+
   /** Asks the Foreman for a handoff note, waits until it saved one and is idle, then clears its context. */
   async function handoffForeman(): Promise<string> {
     const id = await ensureForeman();
-    const start = Date.now();
-    await say(id, `[factory] The human pressed "Handoff + clear Foreman". Save a handoff note for your next session (${NOTE_LINES} lines or fewer: open asks, promises, what to watch) with \`bb factory note --set "<text>"\`. Then end your turn. Your context is cleared after that.`);
-    for (;;) {
-      const saved = ((await bb.storage.kv.get<Note>("foremanNote"))?.at ?? 0) >= start;
-      const { status } = await bb.sdk.threads.get({ threadId: id });
-      if (saved && (status === "idle" || status === "error")) break;
-      if (Date.now() - start > HANDOFF_MS) throw new Error(`The Foreman did not ${saved ? "go idle" : "save a note"} within 2 min. Its context was not cleared.`);
-      await new Promise((r) => setTimeout(r, 2000));
-    }
+    await waitForNote(id, "The Foreman", `[factory] The human pressed "Handoff + clear Foreman". Save a handoff note for your next session (${NOTE_LINES} lines or fewer: open asks, promises, what to watch) with \`bb factory note --set "<text>"\`. Then end your turn. Your context is cleared after that.`,
+      async () => (await bb.storage.kv.get<Note>("foremanNote"))?.at ?? 0);
     return clearForeman();
+  }
+
+  /** Same flow for a planner: fresh note on the Plan ticket, then a clear; plannerBrief comes back through contributeInstructions. One at a time per plan. */
+  const planHandoffs = new Map<string, Promise<void>>();
+  function handoffPlanner(planId: string, why: string): Promise<void> {
+    let p = planHandoffs.get(planId);
+    if (p === undefined) planHandoffs.set(planId, (p = runPlannerHandoff(planId, why).finally(() => planHandoffs.delete(planId))));
+    return p;
+  }
+  async function runPlannerHandoff(planId: string, why: string) {
+    const plan = (await store.read()).tickets.find((t) => t.id === planId);
+    const id = plan?.plannerThreadId;
+    if (!id || plan.state !== "Plan") return;
+    const noteAt = async () => (await store.read()).tickets.find((t) => t.id === planId)?.plannerNote?.at ?? 0;
+    await waitForNote(id, `The ${planId} planner`, `[factory] Context clear (${why}). Save a fresh handoff note for your next session (${PLAN_NOTE_LINES} lines or fewer: decisions, open questions, item status) with \`bb factory note ${planId} --set "<text>"\`. Then end your turn. Your context is cleared after that; the note, the item states and the open plan texts come back.`, noteAt);
+    await bb.sdk.threads.clearContext({ threadId: id });
+    await store.ticket(planId, (x) => void x.log.push({ at: Date.now(), text: `planner context cleared (${why})` }));
   }
 
   /** Same as `bb plugin build && bb plugin reload factory`. The reload restarts this plugin, so it runs after the reply. */
@@ -624,6 +655,13 @@ export default async function plugin(bb: BbPluginApi) {
   const reloadSoon = () => void setTimeout(() => void bb.sdk.plugins.reload({ pluginId: bb.pluginId }).catch((e) => ((reloading = false), bb.log.warn(`reload: ${e}`))), 500);
   bb.events.on("thread.idle", ({ thread }) => {
     if (archiveLater.delete(thread.id)) void bb.sdk.threads.archive({ threadId: thread.id }).catch(() => {});
+    const plan = lastBoard.tickets.find((t) => isPlanner(t, thread.id) && t.state === "Plan");
+    // A large planner hands off and clears, like the Foreman below. Returned so the idle handler awaits it.
+    if (plan && !planHandoffs.has(plan.id)) {
+      return bb.sdk.threads.context({ threadId: thread.id }).then(({ usage }) => {
+        if (usage && usage.usedTokens > 0.4 * usage.modelContextWindow) return handoffPlanner(plan.id, "the thread is large");
+      }).catch((e) => bb.log.warn(`planner handoff ${plan.id}: ${errText(e)}`));
+    }
     if (thread.id !== foremanId) return;
     // Keep the Foreman small: clear it when idle and over 40% of its context window.
     void bb.sdk.threads.context({ threadId: thread.id }).then(({ usage }) => {
@@ -701,6 +739,7 @@ export default async function plugin(bb: BbPluginApi) {
     for (const t of b.tickets) prev.set(t.id, t.state);
     holders = new Set(b.tickets.flatMap((t) => (t.claim ? [t.claim.threadId] : [])));
     foremanBrief = briefOf(b);
+    lastBoard = b;
   }
 
   /** Who may do a human-only action: the board (an RPC from a client), the Foreman or the CoS thread (the CLI). */
@@ -848,7 +887,7 @@ export default async function plugin(bb: BbPluginApi) {
       { name: "priority", summary: "Foreman and Chief of Staff only: change the start order of Ready tickets", usage: "bb factory priority <id> --first|--before <F-id>" },
       { name: "pool", summary: "Show or set the pool size (max active workers)", usage: "bb factory pool [<n>]" },
       { name: "foreman", summary: "Show the Foreman", usage: "bb factory foreman" },
-      { name: "note", summary: "Show or set the Foreman's handoff note", usage: `bb factory note [--set "<text>"]` },
+      { name: "note", summary: "Show or set the Foreman's handoff note", usage: `bb factory note [<plan-id>] [--set "<text>"]` },
     ],
     async run(argv, ctx) {
       const json = argv.includes("--json");
@@ -1052,6 +1091,22 @@ export default async function plugin(bb: BbPluginApi) {
             return ok({ pool }, `Pool size ${pool}: at most ${pool} active workers; extra Ready tickets wait.`);
           }
           case "note": {
+            if (id !== undefined && /^F-\d+$/i.test(id)) {
+              const pid = id.toUpperCase();
+              if (args.length === 0) {
+                const n = (await store.read()).tickets.find((t) => t.id === pid)?.plannerNote ?? null;
+                return ok(n, n?.text ?? "No handoff note.");
+              }
+              const text = args[0] === "--set" && args.length === 2 ? args[1].trim() : "";
+              if (text === "") break;
+              if (text.split("\n").length > PLAN_NOTE_LINES) throw new Error(`The note has more than ${PLAN_NOTE_LINES} lines. Make it shorter.`);
+              const saved = { text, at: Date.now() };
+              await store.ticket(pid, (x) => {
+                if (!isPlanner(x, ctx.threadId)) throw new Error(`${pid}: only its planner (${x.plannerThreadId ?? "none"}) can set its note.`);
+                x.plannerNote = saved;
+              });
+              return ok(saved, `Handoff note saved on ${pid}. Your next session gets it in its instructions.`);
+            }
             if (id === undefined) return ok(foremanNote, foremanNote?.text ?? "No handoff note.");
             const text = id === "--set" ? (args[0] ?? "").trim() : "";
             if (text === "" || args.length > 1) break;
