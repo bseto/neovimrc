@@ -27,7 +27,7 @@ export type Evidence = {
   /** True when the command is the repo's fixed check, run in the repo root. Only that passes a code ticket's gate. */
   check?: boolean;
 };
-export type Claim = { station: Station; threadId: string; since: number; heartbeatAt: number; nudgedAt: number | null; checkedAt?: number };
+export type Claim = { station: Station; threadId: string; since: number; heartbeatAt: number; nudgedAt: number | null; checkedAt?: number; toolRenewals?: number };
 /** Things the factory may do itself when the human clicks an option. Nothing else runs. */
 export const ACTIONS = ["reload-plugin", "start-ticket", "retry-station"] as const;
 export type Action = (typeof ACTIONS)[number];
@@ -143,6 +143,7 @@ function holder(t: Ticket, threadId: string | undefined): Claim {
 export function heartbeat(t: Ticket, threadId: string, now: number): boolean {
   if (t.claim?.threadId !== threadId || t.state === "Needs human") return false;
   t.claim.heartbeatAt = now;
+  t.claim.toolRenewals = 0;
   // After a nudge only the stall check clears it: the nudge message itself makes thread events.
   if (t.claim.nudgedAt === null) t.claim.checkedAt = now;
   return true;
@@ -375,7 +376,8 @@ export function nextDispatches(b: Board, pool = DEFAULT_POOL): string[] {
 /** Human-only `bb factory` commands. Any thread can unset BB_THREAD_ID, so the CLI never counts as the human. */
 /** What the worker thread looks like now, read with the bb SDK. `prompt` is the text of a pending permission prompt. */
 export type Probe = { status: string; toolRunning: boolean; newestEventAt: number; prompt: string | null };
-export type StallAction = { step: "renew" | "nudge" | "park" | "needs-human"; reason: string; prompt?: string };
+export type StallAction = { step: "renew" | "nudge" | "park" | "needs-human"; reason: string; prompt?: string; toolRenew?: boolean };
+export const TOOL_RENEW_CAP = 2;
 export const NUDGE_GRACE_MS = 5 * 60_000;
 
 /** Time to look at the worker: quiet for one lease, or the nudge grace ran out. */
@@ -389,9 +391,10 @@ export function stallDue(t: Ticket, now: number, leaseMs: number): boolean {
 export function stallAction(c: Claim, p: Probe): StallAction {
   if (p.prompt !== null) return { step: "needs-human", reason: "waits on a permission prompt", prompt: p.prompt };
   if (p.status === "active" || p.status === "starting") return { step: "renew", reason: `thread is ${p.status}` };
-  // shortcut: an idle thread with a started-but-unfinished tool item counts as busy; an interrupted run can leave one behind until the next turn.
-  if (p.toolRunning && p.status !== "error") return { step: "renew", reason: "a tool call is still running" };
-  if (p.newestEventAt > (c.checkedAt ?? c.heartbeatAt)) return { step: "renew", reason: "new thread events since the last check" };
+  const fresh = p.newestEventAt > (c.checkedAt ?? c.heartbeatAt);
+  // An interrupted run can leave a dangling tool item, so a quiet tool renews only TOOL_RENEW_CAP times, then nudge -> park.
+  if (p.toolRunning && p.status !== "error" && c.nudgedAt === null && (fresh || (c.toolRenewals ?? 0) < TOOL_RENEW_CAP)) return { step: "renew", reason: "a tool call is still running", toolRenew: !fresh };
+  if (fresh) return { step: "renew", reason: "new thread events since the last check" };
   return c.nudgedAt === null ? { step: "nudge", reason: `thread is ${p.status} with no new events` } : { step: "park", reason: `still ${p.status} ${NUDGE_GRACE_MS / 60_000}m after the nudge` };
 }
 
@@ -409,10 +412,10 @@ function stallHandoff(t: Ticket, c: Claim): string {
 export function applyStall(t: Ticket, a: StallAction, now: number): void {
   const c = t.claim!;
   if (a.step === "renew") {
-    Object.assign(c, { heartbeatAt: now, nudgedAt: null, checkedAt: now });
+    Object.assign(c, { heartbeatAt: now, nudgedAt: null, checkedAt: now, toolRenewals: a.toolRenew ? (c.toolRenewals ?? 0) + 1 : 0 });
     note(t, now, `still working: ${a.reason}`);
   } else if (a.step === "nudge") {
-    Object.assign(c, { nudgedAt: now, checkedAt: now });
+    Object.assign(c, { nudgedAt: now, checkedAt: now, toolRenewals: 0 });
     note(t, now, `nudged ${c.threadId}: ${a.reason}`);
   } else if (a.step === "park") {
     t.handoff = stallHandoff(t, c);

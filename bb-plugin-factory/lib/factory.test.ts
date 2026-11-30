@@ -306,6 +306,35 @@ test("stall check: an idle thread is nudged, then parked with a handoff 5m later
   assert.deepEqual(nextDispatches({ nextId: 2, tickets: [t] }), []); // only the human starts it again
 });
 
+test("stall check: a dangling tool with no new events renews twice, then nudges and parks", () => {
+  const t = ticket();
+  claim(t, "b", 0);
+  const tool = { ...idle, toolRunning: true };
+  for (const now of [10, 20]) {
+    const a = stallAction(t.claim!, tool);
+    assert.equal(a.step, "renew");
+    applyStall(t, a, now);
+  }
+  assert.equal(t.claim?.toolRenewals, 2);
+  const n = stallAction(t.claim!, tool);
+  assert.equal(n.step, "nudge");
+  applyStall(t, n, 30);
+  assert.equal(t.claim?.toolRenewals, 0);
+  assert.equal(stallAction(t.claim!, tool).step, "park");
+});
+
+test("stall check: a tool with new events at each check keeps renewing past the cap", () => {
+  const t = ticket();
+  claim(t, "b", 0);
+  for (const now of [10, 20, 30, 40]) {
+    const a = stallAction(t.claim!, { ...idle, toolRunning: true, newestEventAt: now - 1 });
+    assert.equal(a.step, "renew");
+    assert.match(a.reason, /tool call/);
+    applyStall(t, a, now);
+    assert.equal(t.claim?.toolRenewals, 0);
+  }
+});
+
 test("stall check: a permission prompt goes to Needs human, not parked", () => {
   const t = ticket();
   claim(t, "b", 0);
