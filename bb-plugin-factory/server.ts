@@ -8,7 +8,7 @@ import { basename, dirname, isAbsolute, join } from "node:path";
 import { defineRpcContract, type BbPluginApi, type ExperimentalPluginRpcHandlerContext } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import {
-  ACTIONS, chatTargets, activeCount, addBatch, DEFAULT_CHECK, isCode, MASKED, addOutput, addPlanTickets, migrateReportLinks, applyStall, archiveDue, NUDGE_GRACE_MS, type Probe, stallAction, stallDue, claim, decide, held, heartbeat, insideRoot, isFinal, refreshDue, makeSummary, markOutput, MOVE_TO, moveTicket, prioritize, startNow, DEFAULT_POOL, NEEDS_LIMIT, nextDispatches, nextPull, plannersDue, planOf, plannerBrief, PLAN_NOTE_LINES, isPlanner, settlePlans, OUTPUT_KINDS, proposePlan, askPlanner, answerWorker, setDrafts, editDraft, markReady, raiseNeeds, workerNeeds, REASONS, reject, setArchived,
+  ACTIONS, chatTargets, activeCount, addBatch, DEFAULT_CHECK, isCode, MASKED, addOutput, addPlanTickets, migrateReportLinks, applyStall, archiveDue, NUDGE_GRACE_MS, type Probe, stallAction, stallDue, claim, decide, held, heartbeat, insideRoot, isFinal, refreshDue, makeSummary, markOutput, MOVE_TO, moveTicket, prioritize, startNow, DEFAULT_POOL, NEEDS_LIMIT, nextDispatches, nextPull, plannersDue, planOf, plannerBrief, PLAN_NOTE_LINES, isPlanner, settlePlans, OUTPUT_KINDS, proposePlan, askPlanner, answerWorker, setDrafts, editDraft, markReady, markOneReady, raiseNeeds, workerNeeds, REASONS, reject, setArchived,
   KINDS, serialStore, settle, STATES, startState, stationFor, submit, waitsOn,
   type Action, type BatchItem, type Board, type Evidence, type Kind, type Option, type Output, type Reason, type State, type Ticket,
   recordChange, checkDesign, humanChat, proposeEdit, applyProposal, dismissProposal, bodyWithChecks, setCriterion, MAX_REASON,
@@ -78,7 +78,7 @@ export const rpcContract = defineRpcContract({
     output: z.object({ ok: z.boolean() }),
   },
   /** Board, Foreman or CoS: all drafts of a Plan ticket become Ready tickets at once, or none do. */
-  mark_ready: { input: z.object({ id: z.string() }), output: z.object({ ids: z.array(z.string()) }) },
+  mark_ready: { input: z.object({ id: z.string(), key: z.string().optional() }), output: z.object({ ids: z.array(z.string()) }) },
   /** Board, Foreman or CoS: apply (all parts or none) or dismiss a planner's edit proposal on Plan ticket `id`. */
   proposal: { input: z.object({ id: z.string(), proposalId: z.string(), apply: z.boolean() }), output: z.object({ ok: z.literal(true) }) },
 });
@@ -887,9 +887,9 @@ export default async function plugin(bb: BbPluginApi) {
       if (planner) await say(planner, `[factory] The human ${apply ? "applied" : "dismissed"} your edit ${pr.id} (${pr.parts.map((x) => x.id).join(", ")}).${apply ? " The tickets changed; history shows it as by planner, approved by human." : " No ticket changed."}`);
       return { ok: true as const };
     },
-    mark_ready: async ({ id }, ctx) => {
+    mark_ready: async ({ id, key }, ctx) => {
       const by = await actor(ctx, "mark drafts ready");
-      return { ids: await store.write((b) => markReady(b, findTicket(b, id), Date.now(), by)) };
+      return { ids: await store.write((b) => (key ? [markOneReady(b, findTicket(b, id), key, Date.now(), by)] : markReady(b, findTicket(b, id), Date.now(), by))) };
     },
   });
 

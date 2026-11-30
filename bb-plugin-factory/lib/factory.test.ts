@@ -4,7 +4,7 @@ import { mkdtemp, mkdir, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { artifactIndex, criteriaVersion, stampAt, toDo } from "./stamp.ts";
-import { activeCount, addBatch, chatTargets, humanChat, addOutput, addPlanTickets, migrateReportLinks, ticketKey, TICKET_MAX_BYTES, MASKED, applyStall, archiveDue, proposePlan, askPlanner, answerWorker, setDrafts, editDraft, markReady, missingHeadings, startNow, planParts, bodyWithChecks, startState, claim, decide, DROP, insideRoot, makeSummary, isFinal, markOutput, moveTicket, refreshDue, nextDispatches, nextPull, plannersDue, planOf, plannerBrief, settlePlans, prioritize, raiseNeeds, workerNeeds, reject, setCriterion, serialStore, setArchived, settle, stallAction, stallDue, heartbeat, NUDGE_GRACE_MS, submit, waitsOn, recordChange, proposeEdit, applyProposal, dismissProposal, type Board, type Ticket } from "./factory.ts";
+import { activeCount, addBatch, chatTargets, humanChat, addOutput, addPlanTickets, migrateReportLinks, ticketKey, TICKET_MAX_BYTES, MASKED, applyStall, archiveDue, proposePlan, askPlanner, answerWorker, setDrafts, editDraft, markReady, markOneReady, missingHeadings, startNow, planParts, bodyWithChecks, startState, claim, decide, DROP, insideRoot, makeSummary, isFinal, markOutput, moveTicket, refreshDue, nextDispatches, nextPull, plannersDue, planOf, plannerBrief, settlePlans, prioritize, raiseNeeds, workerNeeds, reject, setCriterion, serialStore, setArchived, settle, stallAction, stallDue, heartbeat, NUDGE_GRACE_MS, submit, waitsOn, recordChange, proposeEdit, applyProposal, dismissProposal, type Board, type Ticket } from "./factory.ts";
 
 const ticket = (): Ticket => ({
   id: "F-1", title: "t", body: "", jira: null, repo: "/r", projectId: "p", state: "Ready", claim: null,
@@ -707,6 +707,33 @@ test("draft: planner only; bad headings and cycles refused; edit re-checks; mark
   assert.deepEqual(bb.dependsOn, ["F-10", "F-2"]);
   assert.deepEqual([a.acceptance, a.planId], [["npm test passes."], "F-1"]);
   assert.throws(() => markReady(b, plan, 4, "board"), /at least one draft/);
+});
+
+test("markOneReady: one draft becomes one Ready ticket; draft deps go first and are rewritten to the new F-id", () => {
+  const body = "## Goal\nShip.\n## Steps\n1. Do.\n## Acceptance checks\nnpm test passes.";
+  const dr = (key: string, dependsOn?: string[]) => ({ key, title: key.toUpperCase(), kind: "code" as const, repo: "/r", body, ...(dependsOn ? { dependsOn } : {}) });
+  const plan: Ticket = { ...ticket(), id: "F-1", state: "Plan", plannerThreadId: "pl", items: [], drafts: [dr("a", ["F-2"]), dr("b", ["a"]), dr("c")] };
+  const b: Board = { nextId: 10, tickets: [plan, { ...ticket(), id: "F-2", state: "Done" }] };
+  // A draft that waits on an unmarked draft is refused; nothing changes.
+  assert.throws(() => markOneReady(b, plan, "b", 1, "board"), /Mark a ready first\./);
+  assert.deepEqual([b.tickets.length, b.nextId, plan.drafts!.length, plan.items], [2, 10, 3, []]);
+  assert.throws(() => markOneReady(b, plan, "zz", 1, "board"), /no draft "zz"/);
+  // Marking "a" adds exactly one Ready ticket, keeps its F-id dep and rewrites b's dep.
+  assert.equal(markOneReady(b, plan, "a", 2, "board"), "F-10");
+  assert.equal(b.tickets.length, 3);
+  const a = b.tickets[2];
+  assert.deepEqual([a.id, a.state, a.dependsOn, a.planId], ["F-10", "Ready", ["F-2"], "F-1"]);
+  assert.deepEqual(plan.drafts!.map((d) => [d.key, d.dependsOn]), [["b", ["F-10"]], ["c", undefined]]);
+  assert.deepEqual(plan.items, ["F-10"]);
+  assert.match(plan.log.at(-1)!.text, /draft a marked ready by board: F-10/);
+  // Marking "b" then makes a ticket that depends on F-10.
+  assert.equal(markOneReady(b, plan, "b", 3, "board"), "F-11");
+  assert.deepEqual(b.tickets[3].dependsOn, ["F-10"]);
+  assert.deepEqual(plan.drafts!.map((d) => d.key), ["c"]);
+  assert.equal(markOneReady(b, plan, "c", 4, "board"), "F-12");
+  assert.deepEqual([plan.drafts, plan.items], [[], ["F-10", "F-11", "F-12"]]);
+  plan.state = "Done";
+  assert.throws(() => markOneReady(b, plan, "c", 5, "board"), /not Plan/);
 });
 
 test("ask routes to the item's planner, else refuses toward needs; answer is planner only and refused on Needs human", () => {

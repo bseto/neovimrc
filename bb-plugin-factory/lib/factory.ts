@@ -412,6 +412,25 @@ export function markReady(b: Board, plan: Ticket, now: number, by: string): stri
   return made;
 }
 
+/** Board, Foreman or CoS: one draft becomes a Ready ticket. Its draft deps must be marked first; the other drafts' deps on it become its F-id. Atomic. */
+export function markOneReady(b: Board, plan: Ticket, key: string, now: number, by: string): string {
+  if (plan.state !== "Plan") throw new Error(`${plan.id} is ${plan.state}, not Plan.`);
+  const drafts = plan.drafts ?? [];
+  const d = drafts.find((x) => x.key === key);
+  if (!d) throw new Error(`${plan.id} has no draft "${key}".`);
+  const dep = d.dependsOn?.find((x) => drafts.some((o) => o.key === x));
+  if (dep) throw new Error(`Mark ${dep} ready first.`);
+  const c: Board = { ...b, tickets: [...b.tickets] }; // work on a copy so a bad rest changes nothing
+  const id = addBatch(c, draftBatch(plan, [d]), plan.projectId, now)[key];
+  const rest = drafts.filter((x) => x !== d).map((x) => (x.dependsOn?.includes(key) ? { ...x, dependsOn: x.dependsOn.map((y) => (y === key ? id : y)) } : x));
+  if (rest.length) checkDrafts(c, plan, rest);
+  Object.assign(b, c);
+  plan.drafts = rest;
+  plan.items = [...(plan.items ?? []), id];
+  note(plan, now, `draft ${key} marked ready by ${by}: ${id}`);
+  return id;
+}
+
 const draftBatch = (t: Ticket, drafts: Draft[]): BatchItem[] =>
   drafts.map((d) => ({ key: d.key, title: d.title, repo: d.repo, kind: d.kind, jira: t.jira, dependsOn: d.dependsOn, ...planParts(d.body), planId: t.id, ...(d.project ? { projectTag: d.project } : {}), ...(d.design ? { design: d.design } : {}) }));
 

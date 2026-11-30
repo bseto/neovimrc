@@ -566,6 +566,27 @@ test("draft: CLI is planner only and resolves repos; edit_draft and mark_ready a
   assert.equal(after.tickets[1].kind, "doc");
 });
 
+test("mark_ready with a key marks one draft; refused for plugins; without a key marks all", async () => {
+  const { harness, kv } = await host();
+  const b = await readBoard(kv);
+  const body = "## Goal\nA.\n## Steps\n1. A.\n## Acceptance checks\nTests pass.";
+  const dr = (key: string, dependsOn?: string[]) => ({ key, title: key.toUpperCase(), kind: "doc" as const, repo: "/r", body, ...(dependsOn ? { dependsOn } : {}) });
+  Object.assign(b.tickets[0], { state: "Plan", kind: "plan", claim: null, needs: null, parked: true, plannerThreadId: "pl", drafts: [dr("a"), dr("b", ["a"]), dr("c")] });
+  await kv.set("board", b);
+  const plugin = { experimental_caller: { kind: "plugin", pluginId: "x" } } as const;
+  await assert.rejects(harness.behavior.callRpc("mark_ready", { id: "F-1", key: "a" }, plugin), /Refused: only the Factory board/);
+  await assert.rejects(harness.behavior.callRpc("mark_ready", { id: "F-1", key: "b" }), /Mark a ready first/);
+  assert.equal((await readBoard(kv)).tickets.length, 1);
+  assert.deepEqual(await harness.behavior.callRpc("mark_ready", { id: "F-1", key: "a" }), { ids: ["F-2"] });
+  let after = await readBoard(kv);
+  assert.equal(after.tickets.length, 2);
+  assert.deepEqual(after.tickets[0].drafts!.map((d) => [d.key, d.dependsOn]), [["b", ["F-2"]], ["c", undefined]]);
+  assert.deepEqual(await harness.behavior.callRpc("mark_ready", { id: "F-1" }), { ids: ["F-3", "F-4"] });
+  after = await readBoard(kv);
+  assert.deepEqual([after.tickets.length, after.tickets[0].drafts, after.tickets[0].items], [4, [], ["F-2", "F-3", "F-4"]]);
+  assert.deepEqual(after.tickets[2].dependsOn, ["F-2"]);
+});
+
 test("ask and answer CLI: the question reaches the planner, the answer reaches the claim holder", async () => {
   const sent: { threadId: string; input: unknown }[] = [];
   const { bb, harness } = createFakePluginHost({
