@@ -5,6 +5,7 @@ import { definePluginApp, ThreadChat, useBbNavigate, useRealtime, useRpc } from 
 import type { FactoryState, Output, rpcContract, Ticket } from "./server";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
+import { Input } from "@/components/ui/input";
 import { cn } from "@/lib/utils";
 import { artifactHref, stampAt } from "./lib/stamp";
 import { useIsCompactViewport } from "@/components/ui/hooks/use-compact-viewport";
@@ -130,12 +131,55 @@ function headline(t: Ticket, s: FactoryState): string {
   return `${t.state}: ${t.title}`;
 }
 
+type Fields = { title: string; body: string; repo: string; jira: string };
+
+/** Edits an unclaimed ticket; the server refuses if a worker claimed it meanwhile. */
+function EditForm({ t, act, done }: { t: Ticket; act: Actions; done: () => void }) {
+  const [f, setF] = useState<Fields>({ title: t.title, body: t.body, repo: t.repo, jira: t.jira ?? "" });
+  const field = (k: keyof Fields) => ({ value: f[k], onChange: (e: { target: { value: string } }) => setF({ ...f, [k]: e.target.value }) });
+  return (
+    <form className="flex flex-col gap-1.5" onSubmit={(e) => { e.preventDefault(); act.edit(t.id, f).then(done, () => {}); }}>
+      <div className="cos-sec">Edit ticket</div>
+      <Input aria-label="Title" placeholder="Title" required {...field("title")} />
+      <textarea aria-label="Body" placeholder="Body" rows={4} className="w-full rounded-md border border-input bg-transparent px-2 py-1 text-xs" {...field("body")} />
+      <Input aria-label="Repo" placeholder="/absolute/path/to/repo" required {...field("repo")} />
+      <Input aria-label="Jira key" placeholder="Jira key (optional)" {...field("jira")} />
+      <div className="flex gap-1.5">
+        <Button type="submit" size="sm" variant="secondary" className="flex-1">Save</Button>
+        <Button type="button" size="sm" variant="ghost" onClick={done}>Cancel</Button>
+      </div>
+    </form>
+  );
+}
+
+/** Text with `code` parts; each code part gets a copy button. */
+function CopyText({ text }: { text: string }) {
+  return (
+    <>
+      {text.split(/(`[^`]+`)/).map((part, i) => {
+        if (!/^`[^`]+`$/.test(part)) return <span key={i}>{part}</span>;
+        const code = part.slice(1, -1);
+        return (
+          <span key={i} className="inline-flex max-w-full items-center gap-0.5 rounded bg-muted px-1 align-middle">
+            <code className="break-all text-[11px]">{code}</code>
+            <button type="button" aria-label={`Copy ${code}`} title="Copy" className="shrink-0 rounded p-0.5 text-muted-foreground hover:bg-state-hover hover:text-foreground" onClick={() => void navigator.clipboard.writeText(code)}>
+              <Icon name="Copy" className="size-3" />
+            </button>
+          </span>
+        );
+      })}
+    </>
+  );
+}
+
 function TicketCard({ t, s, now, act }: { t: Ticket; s: FactoryState; now: number; act: Actions }) {
   const navigate = useBbNavigate();
   const [open, setOpen] = useState(t.state === "Needs human");
   const [showEvidence, setShowEvidence] = useState(false);
   const [showHandoff, setShowHandoff] = useState(false);
   const href = artifactHref(t);
+  const [editing, setEditing] = useState(false);
+  const canEdit = t.claim === null && (t.state === "Ready" || t.state === "Needs human" || (t.parked === true && t.state !== "Done" && t.state !== "Archived" && t.state !== "Dropped"));
   const canDispatch = (t.state === "Plan" || t.state === "Ready" || t.state === "Verify") && t.claim === null;
   const live = t.state === "Needs human" || ((t.state === "Build" || t.state === "Verify") && t.claim !== null);
   return (
@@ -168,15 +212,29 @@ function TicketCard({ t, s, now, act }: { t: Ticket; s: FactoryState; now: numbe
           ) : null}
           {t.needs ? (
             <div className="flex flex-col gap-1.5">
-              <div className="cos-sec">I need you to answer</div>
-              <div className="font-semibold leading-snug text-foreground">{t.needs.ask}</div>
+              <div className="cos-sec">Question</div>
+              <div className="font-semibold leading-snug text-foreground"><CopyText text={t.needs.ask} /></div>
+              {t.needs.why ? (
+                <>
+                  <div className="cos-sec">Why</div>
+                  <div className="leading-snug text-muted-foreground"><CopyText text={t.needs.why} /></div>
+                </>
+              ) : null}
+              <div className="cos-sec">Where we are</div>
+              <div className="leading-snug text-muted-foreground"><CopyText text={t.needs.where ?? t.needs.next ?? ""} /></div>
+              {t.needs.steps?.length ? (
+                <ol className="ml-4 list-decimal space-y-0.5 leading-relaxed text-foreground marker:text-muted-foreground">
+                  {t.needs.steps.map((step, i) => <li key={i}><CopyText text={step} /></li>)}
+                </ol>
+              ) : null}
+              <div className="cos-sec">Options</div>
               {t.needs.options.map((o, i) => (
-                <Button key={i} size="sm" variant="outline" className="h-auto justify-between gap-2 py-1 text-left" onClick={() => act.decide(t.id, i)}>
-                  <span className="min-w-0 whitespace-normal">{o.label}</span>
-                  <span className="shrink-0 text-muted-foreground">→ {o.to}</span>
+                <Button key={i} size="sm" variant={o.action ? "secondary" : "outline"} className="h-auto flex-col items-start gap-0.5 py-1 text-left" onClick={() => act.decide(t.id, i)}>
+                  <span className="flex min-w-0 items-center gap-1 whitespace-normal font-semibold">{o.action ? <Icon name="Play" className="size-3 shrink-0" /> : null}{o.label}</span>
+                  <span className="min-w-0 whitespace-normal font-normal text-muted-foreground">{o.effect ?? `→ ${o.to}`}</span>
                 </Button>
               ))}
-              <div className="text-[11px] text-muted-foreground">Next: {t.needs.next} · {ago(now - t.needs.at)} ago</div>
+              <div className="text-[11px] text-muted-foreground">Asked {ago(now - t.needs.at)} ago</div>
             </div>
           ) : null}
           {t.evidence.length ? (
@@ -200,7 +258,13 @@ function TicketCard({ t, s, now, act }: { t: Ticket; s: FactoryState; now: numbe
               {showHandoff ? <div className="mt-1 whitespace-pre-wrap break-words text-[11px] leading-relaxed text-muted-foreground">{t.handoff}</div> : null}
             </div>
           ) : null}
+          {editing && canEdit ? <EditForm t={t} act={act} done={() => setEditing(false)} /> : null}
           <div className="flex flex-wrap gap-1.5">
+            {canEdit && !editing ? (
+              <Button size="sm" variant="ghost" className="h-auto px-1 py-0.5 text-[11px]" onClick={() => setEditing(true)}>
+                <Icon name="Pencil" className="size-3" /> Edit
+              </Button>
+            ) : null}
             {t.claim && !t.claim.threadId.startsWith("pending-") ? (
               <Button size="sm" variant="ghost" className="h-auto px-1 py-0.5 text-[11px]" onClick={() => navigate.toThread(t.claim!.threadId)}>
                 <Icon name="UserRound" className="size-3" /> Open worker
@@ -338,7 +402,7 @@ function FloorView({ s, now }: { s: FactoryState; now: number }) {
   );
 }
 
-type Actions = { archive: (id: string, archived: boolean) => void; dispatch: (id: string) => void; decide: (id: string, i: number) => void; mark: (id: string, i: number) => void };
+type Actions = { archive: (id: string, archived: boolean) => void; edit: (id: string, f: Fields) => Promise<unknown>; dispatch: (id: string) => void; decide: (id: string, i: number) => void; mark: (id: string, i: number) => void };
 
 function FactoryPage() {
   const { rpc, data, error, report, refetch } = useFactory();
@@ -346,9 +410,15 @@ function FactoryPage() {
   const [tab, setTab] = useState<"board" | "floor">("board");
   const [chatId, setChatId] = useState<string | null>(null);
   const [showArchived, setShowArchived] = useState(false);
+  const [busy, setBusy] = useState<"handoff" | "reload" | null>(null);
+  const run = (k: "handoff" | "reload") => {
+    setBusy(k);
+    rpc.call(k).then(refetch, report).finally(() => setBusy(null));
+  };
   const now = Date.now();
   const act: Actions = {
     archive: (id, archived) => void rpc.call("archive", { id, archived }).then(refetch, report),
+    edit: (id, f) => rpc.call("edit", { id, ...f }).then(refetch, (e) => { report(e); throw e; }),
     dispatch: (id) => void rpc.call("dispatch", { id }).then(refetch, report),
     decide: (id, index) => void rpc.call("decide", { id, index }).then(refetch, report),
     mark: (id, index) => void rpc.call("mark", { id, index }).then(refetch, report),
@@ -375,10 +445,16 @@ function FactoryPage() {
             {data?.foremanThreadId ? "Open Foreman" : "Start Foreman"}
           </Button>
           {data?.foremanThreadId ? (
-            <Button size="sm" variant="ghost" onClick={() => rpc.call("foreman_clear").then(refetch, report)}>Clear Foreman</Button>
+            <Button size="sm" variant="ghost" disabled={busy !== null} onClick={() => run("handoff")}>
+              {busy === "handoff" ? "Waiting for handoff…" : "Handoff + clear Foreman"}
+            </Button>
           ) : null}
+          <Button size="sm" variant="outline" disabled={busy !== null} onClick={() => run("reload")}>
+            <Icon name="RefreshCw" className="size-3.5" />
+            {busy === "reload" ? "Reloading…" : "Reload factory"}
+          </Button>
         </div>
-        {error === null ? null : <p role="alert" className="mt-3 text-sm text-destructive">{error}</p>}
+        {error === null ? null : <p role="alert" className="mt-3 whitespace-pre-wrap text-sm text-destructive"><CopyText text={error} /></p>}
         <div className="mt-3">
           {data === null ? (
             <p className="rounded-lg border border-dashed border-border px-4 py-6 text-center text-sm text-muted-foreground">Loading…</p>

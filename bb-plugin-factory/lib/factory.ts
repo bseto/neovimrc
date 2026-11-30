@@ -24,10 +24,15 @@ export type Evidence = {
   at: number;
 };
 export type Claim = { station: Station; threadId: string; since: number; heartbeatAt: number; nudgedAt: number | null };
-export type Option = { label: string; to: State };
+/** Things the factory may do itself when the human clicks an option. Nothing else runs. */
+export const ACTIONS = ["reload-plugin", "start-ticket", "retry-station"] as const;
+export type Action = (typeof ACTIONS)[number];
+/** `effect` says in plain words what happens next; `action` runs before the option applies. Old cards have no effect. */
+export type Option = { label: string; to: State; effect?: string; action?: Action };
 /** What the human reads on the card: a headline with a kind prefix, then at most 4 short bullets (v1 CoS status line). */
 export type Summary = { headline: string; bullets: string[]; at: number };
-export type NeedsHuman = { kind: Reason; ask: string; options: Option[]; next: string; from: State; at: number };
+/** `ask` is the question. Old cards have `next` instead of why/where. */
+export type NeedsHuman = { kind: Reason; ask: string; why?: string; where?: string; steps?: string[]; next?: string; options: Option[]; from: State; at: number };
 export type Ticket = {
   id: string;
   title: string;
@@ -163,15 +168,26 @@ export function reject(t: Ticket, threadId: string | undefined, why: string, now
   note(t, now, `verify rejected by ${c.threadId}: ${why.trim()}`);
 }
 
-export const DROP: Option = { label: "Drop the ticket", to: "Dropped" };
+export const DROP: Option = { label: "Drop the ticket", to: "Dropped", effect: "Stop all work on this ticket. It moves to Dropped." };
 const DROP_LABEL = /\b(drop|abandon)/i;
 
 /** Options may return to the paused state, or send the ticket to Ready or Verify; never straight to Done. The plugin adds Drop. */
 export function raiseNeeds(t: Ticket, n: Omit<NeedsHuman, "from" | "at">, now: number): void {
   if (t.state === "Done" || t.state === "Dropped" || t.state === "Needs human") throw new Error(`${t.id} is ${t.state}.`);
   if (!REASONS.includes(n.kind)) throw new Error(`Reason kind must be one of ${REASONS.join(", ")}.`);
-  if (n.ask.trim() === "" || n.next.trim() === "" || n.options.length === 0) throw new Error("Needs human requires --ask, --next and at least one --option.");
+  const missing = [
+    !n.ask.trim().endsWith("?") && "--question (a real question that ends with ?)",
+    !(n.why?.trim() && (n.why.trim().match(/[.!?](\s|$)/g) ?? []).length <= 2 && n.why.length <= 300) && "--why (1 or 2 plain sentences)",
+    !n.where?.trim() && "--where (what is done and what is blocked)",
+    n.options.length === 0 && "at least one --option",
+  ].filter(Boolean);
+  if (missing.length) throw new Error(`Refused: the card needs ${missing.join(", ")}.`);
   for (const o of n.options) {
+    if (!o.effect?.trim()) throw new Error(`Option "${o.label}" needs an effect line that says what happens next, in plain words.`);
+    if (o.action !== undefined && !ACTIONS.includes(o.action)) throw new Error(`Option "${o.label}": action must be one of ${ACTIONS.join(", ")}.`);
+    if ((o.action === "start-ticket" && o.to !== "Ready") || (o.action === "retry-station" && o.to !== "Ready" && o.to !== "Verify")) {
+      throw new Error(`Option "${o.label}": ${o.action} needs the target ${o.action === "start-ticket" ? "Ready" : "Ready or Verify"}.`);
+    }
     if (o.to !== t.state && o.to !== "Ready" && o.to !== "Verify" && !(o.to === "Done" && t.plan)) throw new Error(`Option "${o.label}" -> ${o.to}: target must be the current state (${t.state}), Ready or Verify.`);
     // A "drop" to Ready restarts at once and loops; the built-in Drop goes to Dropped.
     if (DROP_LABEL.test(o.label)) throw new Error(`Option "${o.label}": every card has a built-in "${DROP.label}" option. Do not add your own.`);
@@ -201,9 +217,13 @@ export function proposePlan(t: Ticket, threadId: string | undefined, raw: string
   t.plan = items;
   raiseNeeds(t, {
     kind: "decide",
-    ask: `Approve this breakdown of ${t.jira ?? t.title}?\n${items.map((x, i) => `${i + 1}. [${x.kind}] ${x.title} (${x.repo}) - ${x.acceptance}`).join("\n")}`,
-    options: [{ label: `Approve: add ${items.length} ticket${items.length === 1 ? "" : "s"}`, to: "Done" }, { label: "Redo the plan", to: "Plan" }],
-    next: "Approve adds the items as Ready tickets. Redo sends the plan worker back to revise.",
+    ask: `Approve this breakdown of ${t.jira ?? t.title}?`,
+    why: "The plan worker split the issue into the items below. Nothing starts until you approve.",
+    where: `Proposed:\n${items.map((x, i) => `${i + 1}. [${x.kind}] ${x.title} (${x.repo}) - ${x.acceptance}`).join("\n")}`,
+    options: [
+      { label: `Approve: add ${items.length} ticket${items.length === 1 ? "" : "s"}`, to: "Done", effect: "The items become Ready tickets and start by themselves." },
+      { label: "Redo the plan", to: "Plan", effect: "The plan worker revises the breakdown." },
+    ],
   }, now);
   return items;
 }
@@ -346,9 +366,10 @@ export function applyStall(t: Ticket, step: Exclude<StallStep, null>, now: numbe
       t,
       {
         kind: "stuck",
-        ask: `${t.id} stalled ${t.attempts} times at ${c.station}.`,
-        options: [{ label: `Retry ${c.station} with a fresh worker`, to: back }],
-        next: "Check the last worker thread for the cause, then retry.",
+        ask: `${t.id} stalled ${t.attempts} times at ${c.station}. Retry with a fresh worker?`,
+        why: `The ${c.station} worker went quiet too many times.`,
+        where: `${c.station === "build" ? "Nothing passed Build yet" : "Build passed"}; ${c.station} is blocked. Check the last worker thread for the cause.`,
+        options: [{ label: `Retry ${c.station} now`, to: back, effect: `A fresh ${c.station} worker starts at once.`, action: "retry-station" }],
       },
       now,
     );
