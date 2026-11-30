@@ -482,96 +482,118 @@ function BoardView({ s, now, act, showArchived, openModels, rpc, report, refetch
   );
 }
 
-// 8x12 pixel villager: h hair, s skin, e eye, b body (state color), l legs.
-const SPRITE = ["..hhhh..", ".hhhhhh.", ".ssssss.", ".sesses.", ".ssssss.", "..bbbb..", ".bbbbbb.", "sbbbbbbs", "sbbbbbbs", "..bbbb..", "..l..l..", ".ll..ll."];
-const WAVE = ["..hhhh..", ".hhhhhh.", ".ssssss.", ".sesses.", ".ssssss.", "..bbbb.s", ".bbbbbbs", "sbbbbbb.", "sbbbbbb.", "..bbbb..", "..l..l..", ".ll..ll."];
-const BODY: Record<Villager, string> = { working: "#3fb950", idle: "#8b949e", stuck: "#f85149", waiting: "#e3b341" };
-const BADGE: Record<Villager, string> = { working: "Code", idle: "Coffee", stuck: "AlertTriangle", waiting: "MessageQuestion" };
+type Rpc = ReturnType<typeof useRpc<typeof rpcContract>>;
+const LANES = [
+  { col: "Build", label: "Building", stage: "build" as Stage, noun: "agent" },
+  { col: "Verify", label: "Verifying", stage: "verify" as Stage, noun: "agent" },
+  { col: "Shipping", label: "Shipping", stage: "ship" as Stage, noun: "agent" },
+  { col: "Needs human", label: "Waiting on you", stage: null, noun: "agent" },
+] as const;
+const commitOf = (t: Ticket) => t.outputs.find((o) => o.kind === "commit")?.link.slice(0, 7);
 
-function Sprite({ state }: { state: Villager }) {
-  const rows = state === "waiting" ? WAVE : SPRITE;
-  const color: Record<string, string> = { h: "#5b3a1e", s: "#f1c27d", e: "#1f2328", b: BODY[state], l: "#30363d" };
+/** One worker: ticket, current step (last log line), time spent, model and effort. Never time left. */
+function AgentCard({ t, s, now, col }: { t: Ticket; s: FactoryState; now: number; col: string }) {
+  const navigate = useBbNavigate();
+  const v = villagerState(t, s, now);
+  const stage = stageOf(t);
+  const threadId = t.claim?.threadId ?? "";
+  const step = t.log.at(-1)?.text.replace(/\s*thr_\w+/g, "") || headline(t, s); // no thread ids on the board
+  const spent = t.claim ? `${v === "waiting" ? "holding slot" : v === "stuck" ? "stuck" : "working"} ${ago(now - t.claim.since)}` : "no worker";
   return (
-    <svg viewBox="0 0 8 12" width={32} height={48} shapeRendering="crispEdges" aria-hidden>
-      {rows.flatMap((row, y) => [...row].map((c, x) => (c === "." ? null : <rect key={`${x}-${y}`} x={x} y={y} width={1} height={1} fill={color[c]} />)))}
-    </svg>
+    <div className={cn("cos-card relative flex min-w-0 flex-col gap-1.5 border border-border bg-card p-3 text-xs", v === "stuck" && "border-destructive")} style={colAccent(col)}>
+      <Corners />
+      <div className="flex items-center gap-2">
+        <span className="fx-mono whitespace-nowrap text-[11px] text-muted-foreground">{t.id}</span>
+        <span className="fx-tag">{t.claim?.station ?? t.kind ?? "code"}</span>
+        <span className="flex-1" />
+        <span className="fx-mono whitespace-nowrap text-[10px]" style={{ color: v === "stuck" ? "var(--cos-c-bad)" : "var(--cos-ac)" }}>{spent}</span>
+      </div>
+      <button type="button" disabled={!threadId || threadId.startsWith("pending-")} onClick={() => navigate.toThread(threadId)} className="fx-title text-left" style={{ color: "var(--cos-ac)" }} title={t.title}>{t.title}</button>
+      <div className="line-clamp-2 text-foreground" title={step}>{step}</div>
+      {t.claim ? <div className="fx-bar"><i style={{ width: `${({ plan: 33, build: 66, verify: 100 } as const)[t.claim.station]}%` }} /></div> : null}
+      <div className="fx-mono text-[10px] text-muted-foreground">{stage ? chip(resolve(s.models, t, stage)) : "no model · holds slot"} · {repoTagOf(t)}</div>
+    </div>
   );
 }
 
-const ZONES = [
-  { state: "Plan", label: "Plan desk", icon: "ListTodo" },
-  { state: "Ready", label: "Queue", icon: "ListTodo" },
-  { state: "Build", label: "Build bench", icon: "Code" },
-  { state: "Verify", label: "Verify desk", icon: "CircleCheck" },
-  { state: "Needs human", label: "Needs human", icon: "MessageQuestion" },
-  { state: "Shipping", label: "Shipping dock", icon: "Truck" },
-  { state: "Done", label: "Done shelf", icon: "Archive" },
-] as const;
-
-function FloorView({ s, now }: { s: FactoryState; now: number }) {
-  const navigate = useBbNavigate();
-  return (
-    <div className="factory-floor rounded-lg border border-border p-3">
-      <style>{`
-        .factory-floor { background-image: linear-gradient(var(--border) 1px, transparent 1px), linear-gradient(90deg, var(--border) 1px, transparent 1px); background-size: 16px 16px; }
-        @keyframes fv-bob { 0%,100% { transform: translateY(0) } 50% { transform: translateY(-3px) } }
-        @keyframes fv-shake { 0%,100% { transform: translateX(0) } 25% { transform: translateX(-2px) } 75% { transform: translateX(2px) } }
-        @keyframes fv-pulse { 0%,100% { opacity: 1 } 50% { opacity: .55 } }
-        .fv-working { animation: fv-bob .6s steps(2) infinite }
-        .fv-stuck { animation: fv-shake .4s steps(2) infinite }
-        .fv-waiting { animation: fv-pulse 1.2s ease-in-out infinite }
-        .fv-idle { opacity: .55 }
-      `}</style>
-      <div className="grid grid-cols-2 gap-3 md:grid-cols-6">
-        {ZONES.map((z) => {
-          const here = s.tickets.filter((t) => t.state === z.state);
-          return (
-            <div key={z.state} className={cn("flex min-h-56 flex-col rounded-md border-2 border-dashed bg-background/80 p-2", z.state === "Needs human" ? "border-amber-500/70" : "border-border")}>
-              <div className="flex items-center gap-1.5 text-xs font-semibold text-muted-foreground">
-                <Icon name={z.icon} className="size-3.5" />
-                {z.label}
-              </div>
-              <div className="mt-2 flex flex-1 flex-wrap content-end items-end gap-3">
-                {here.map((t) => {
-                  const v = villagerState(t, s, now);
-                  if (v === null) {
-                    return (
-                      <div key={t.id} title={`${t.id}: ${t.title}`} className={cn("flex size-10 items-center justify-center rounded-sm border-2 font-mono text-[10px] font-bold", t.state === "Done" || t.state === "Shipping" ? "border-green-600 bg-green-600/15" : "border-amber-700 bg-amber-700/15")}>
-                        {t.id}
-                      </div>
-                    );
-                  }
-                  const threadId = t.claim!.threadId;
-                  return (
-                    <button
-                      key={t.id}
-                      type="button"
-                      onClick={() => !threadId.startsWith("pending-") && navigate.toThread(threadId)}
-                      title={`${t.id} · ${t.claim!.station} · ${v} · quiet ${ago(now - t.claim!.heartbeatAt)}\n${t.log.at(-1)?.text ?? ""}`}
-                      className="flex flex-col items-center"
-                    >
-                      <span className={cn("mb-0.5 rounded-full p-0.5", v === "stuck" ? "bg-destructive text-white" : v === "waiting" ? "bg-amber-400 text-black" : "bg-muted text-muted-foreground")}>
-                        <Icon name={BADGE[v]} className="size-3" />
-                      </span>
-                      <span className={`fv-${v}`}><Sprite state={v} /></span>
-                      <span className="mt-0.5 font-mono text-[10px] font-semibold">{t.id}</span>
-                      <span className="text-[9px] text-muted-foreground">{v} {ago(now - t.claim!.since)}</span>
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
-          );
-        })}
+// Floor: Ready stack, one lane per station with a card per worker, Shipped stack. Pool size is human-only (the rpc checks).
+function FloorView({ s, now, rpc, report, refetch }: { s: FactoryState; now: number; rpc: Rpc; report: (e: unknown) => void; refetch: () => void }) {
+  const [panel, setPanel] = useState<string | null>(null);
+  const ready = s.tickets.filter((t) => t.state === "Ready");
+  const done = s.tickets.filter((t) => t.state === "Done").sort((a, b) => (stampAt(b) ?? 0) - (stampAt(a) ?? 0));
+  const next = ready[0];
+  const last = done[0];
+  const { pool, active } = s.limits;
+  const setPool = (n: number) => { if (n >= 1 && n <= 50) void rpc.call("set_pool", { size: n }).then(refetch, report); };
+  const stack = (label: string, count: number, col: string, body: ReactNode) => (
+    <div className="flex min-w-0 shrink-0 flex-col gap-2 md:w-[230px]" style={colAccent(col)}>
+      <div className="flex items-baseline justify-between"><span className="fx-label" style={{ color: "var(--cos-ac)" }}>{label}</span><span className="fx-head text-2xl font-bold" style={{ fontFamily: "var(--fx-head)", color: "var(--cos-ac)" }}>{count}</span></div>
+      <div className="cos-card relative flex min-h-[150px] flex-col gap-1.5 border bg-card p-3 text-xs" style={{ borderColor: "var(--cos-ac)", boxShadow: "4px 4px 0 -1px var(--background), 4px 4px 0 0 var(--cos-ac), 8px 8px 0 -1px var(--background), 8px 8px 0 0 var(--cos-ac)" }}>
+        <Corners />{body}
       </div>
-      <div className="mt-3 flex flex-wrap gap-3 text-[11px] text-muted-foreground">
-        {(Object.keys(BODY) as Villager[]).map((v) => (
-          <span key={v} className="flex items-center gap-1"><span className="inline-block size-2.5" style={{ background: BODY[v] }} />{v}</span>
-        ))}
+    </div>
+  );
+  return (
+    <div className="cos-board flex flex-col gap-3 p-2" aria-label="Floor">
+      <style>{BOARD_CSS}</style>
+      <div className="flex flex-wrap items-baseline gap-3">
+        <h2 className="text-xl font-bold" style={{ fontFamily: "var(--fx-head)" }}>Floor</h2>
+        <span className="text-xs text-muted-foreground">{pool} slots · {active} working</span>
+        <span className="flex-1" />
+        <span className="flex items-center gap-1" aria-hidden>{Array.from({ length: Math.min(pool, 12) }, (_, i) => <i key={i} className="block h-3 w-3" style={{ background: i < active ? "var(--fx-build)" : "var(--border)" }} />)}</span>
+        <span className="text-xs text-muted-foreground">Agents in parallel</span>
+        <span role="group" aria-label="Agents in parallel" className="inline-flex items-center border border-input">
+          <button type="button" aria-label="Fewer agents" disabled={pool <= 1} className="px-3 py-1 hover:bg-state-hover disabled:opacity-40" onClick={() => setPool(pool - 1)}>−</button>
+          <span className="fx-mono min-w-8 px-2 text-center text-sm font-bold" aria-live="polite">{pool}</span>
+          <button type="button" aria-label="More agents" disabled={pool >= 50} className="px-3 py-1 hover:bg-state-hover disabled:opacity-40" onClick={() => setPool(pool + 1)}>+</button>
+        </span>
+      </div>
+      <div className="flex flex-col gap-4 md:flex-row md:items-start">
+        {stack("Ready stack", ready.length, "Ready", next ? (
+          <>
+            <div className="fx-label text-[10px] text-muted-foreground">Next pull <span className="fx-mono float-right">{next.id}</span></div>
+            <div className="fx-title text-lg" style={{ color: "var(--cos-ac)" }}>{next.title}</div>
+            <span className="fx-tag w-fit">{repoTagOf(next)}</span>
+            <div className="mt-auto text-muted-foreground">{active >= pool ? "Waits for a free slot" : "Starts now"}</div>
+          </>
+        ) : <div className="m-auto text-muted-foreground">Nothing ready</div>)}
+        <div className="grid min-w-0 flex-1 grid-cols-1 gap-3 md:grid-cols-4">
+          {LANES.map((l) => {
+            const items = s.tickets.filter((t) => t.state === l.col && (l.col === "Shipping" || t.claim !== null));
+            return (
+              <section key={l.col} aria-label={l.label} style={colAccent(l.col)} className="fx-col relative flex min-w-0 flex-col gap-2 border border-border bg-background/60 p-2">
+                <Corners />
+                <h3 className="flex items-center gap-2 px-1" style={{ color: "var(--cos-ac)" }}>
+                  <span className="inline-block h-2.5 w-2.5 shrink-0" style={{ background: "var(--cos-ac)" }} />
+                  <span className="fx-title whitespace-nowrap text-base">{l.label}</span>
+                  <span className="whitespace-nowrap text-[11px] text-muted-foreground">{items.length} {l.noun}{items.length === 1 ? "" : "s"}</span>
+                  {l.stage ? (
+                    <button type="button" aria-label={`${l.label} lane settings`} aria-expanded={panel === l.col} className="ml-auto p-1 text-muted-foreground hover:text-foreground" onClick={() => setPanel(panel === l.col ? null : l.col)}>
+                      <Icon name="SlidersHorizontal" className="size-3.5" />
+                    </button>
+                  ) : null}
+                </h3>
+                <div className="px-1"><span className="fx-tag text-[11px] text-foreground">{l.stage ? chip(s.models.column[l.stage]) : "No model · holds slot"}</span></div>
+                {l.stage && panel === l.col ? <ColumnPanel s={s} stage={l.stage} rpc={rpc} report={report} refetch={refetch} /> : null}
+                <div className="flex flex-col gap-3 p-1">
+                  {items.length ? items.map((t) => <AgentCard key={t.id} t={t} s={s} now={now} col={l.col} />) : <span className="px-1 text-[11px] text-muted-foreground">No agents</span>}
+                </div>
+              </section>
+            );
+          })}
+        </div>
+        {stack("Shipped", done.length, "Done", last ? (
+          <>
+            <div className="fx-label text-[10px] text-muted-foreground">Latest <span className="fx-mono float-right">{last.id}</span></div>
+            <div className="fx-title text-lg" style={{ color: "var(--cos-ac)" }}>{last.title}</div>
+            {commitOf(last) ? <span className="fx-tag mt-auto w-fit" style={{ color: "var(--cos-ac)" }}>commit · {commitOf(last)}</span> : null}
+          </>
+        ) : <div className="m-auto text-muted-foreground">Nothing shipped</div>)}
       </div>
     </div>
   );
 }
+
 
 type Actions = { archive: (id: string, archived: boolean) => void; edit: (id: string, f: Fields) => Promise<unknown>; dispatch: (id: string) => void; decide: (id: string, i: number) => void; mark: (id: string, i: number) => void };
 
@@ -608,7 +630,6 @@ function FactoryPage() {
             ))}
           </div>
           <span className="text-xs text-muted-foreground">Lease {data ? Math.round(data.leaseMs / 60_000) : "–"} min · Active workers {data?.limits.active ?? "–"}/{data?.limits.pool ?? "–"} · tickets move only through <code>bb factory</code> gates</span>
-          <Button size="sm" variant="ghost" onClick={() => { const n = Number(window.prompt("Pool size (max active workers)", String(data?.limits.pool ?? 2))); if (n >= 1) void rpc.call("set_pool", { size: Math.floor(n) }).then(refetch, report); }}>Set pool</Button>
           <label className="flex items-center gap-1.5 text-xs text-muted-foreground">
             <input type="checkbox" checked={showArchived} onChange={(e) => setShowArchived(e.target.checked)} />
             Show archived{data ? ` (${data.tickets.filter((t) => t.state === "Archived").length})` : ""}
@@ -638,7 +659,7 @@ function FactoryPage() {
           ) : (
             <>
               {tab !== "floor" ? <div className={cn("min-h-0", tab === "both" ? "flex-[3]" : "flex-1")}><BoardView s={data} now={now} act={act} showArchived={showArchived} openModels={setModels} rpc={rpc} report={report} refetch={refetch} /></div> : null}
-              {tab !== "board" ? <div className={cn("min-h-0 overflow-y-auto", tab === "both" ? "mt-3 flex-[2]" : "flex-1")}><FloorView s={data} now={now} /></div> : null}
+              {tab !== "board" ? <div className={cn("min-h-0 overflow-y-auto", tab === "both" ? "mt-3 flex-[2]" : "flex-1")}><FloorView s={data} now={now} rpc={rpc} report={report} refetch={refetch} /></div> : null}
             </>
           )}
         </div>
