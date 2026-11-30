@@ -12,8 +12,9 @@ import {
   KINDS, serialStore, settle, STATES, stallStep, stationFor, submit, waitsOn,
   type Action, type Board, type Evidence, type Kind, type Option, type Output, type Reason, type State, type Ticket,
 } from "./lib/factory.ts";
+import { applySetting, chip, DEFAULT_MODELS, repoTagOf, resolve, STAGES, type ModelSettings, type Stage } from "./lib/models.ts";
 
-export type { Board, Evidence, Output, Ticket };
+export type { Board, Evidence, ModelSettings, Output, Ticket };
 export type FactoryState = {
   tickets: Ticket[];
   foremanThreadId: string | null;
@@ -21,6 +22,7 @@ export type FactoryState = {
   threads: Record<string, { status: string; title: string | null }>;
   waits: Record<string, "Byron" | "others">;
   limits: { pool: number; active: number; needs: number };
+  models: ModelSettings;
 };
 
 export const rpcContract = defineRpcContract({
@@ -34,6 +36,18 @@ export const rpcContract = defineRpcContract({
   handoff: { input: z.null(), output: z.object({ threadId: z.string() }) },
   reload: { input: z.null(), output: z.object({ ok: z.boolean() }) },
   mark: { input: z.object({ id: z.string(), index: z.number().int().min(0) }), output: z.object({ state: z.string() }) },
+  set_model: {
+    input: z.object({
+      scope: z.enum(["column", "repo", "project", "ticket"]),
+      /** repo tag, "<repo tag>/<project tag>", or ticket id; empty for column */
+      key: z.string(),
+      stage: z.enum(STAGES),
+      field: z.enum(["model", "effort"]),
+      /** null clears the field so it inherits again */
+      value: z.string().nullable(),
+    }),
+    output: z.object({ ok: z.boolean() }),
+  },
   edit: {
     input: z.object({ id: z.string(), title: z.string().optional(), body: z.string().optional(), repo: z.string().optional(), jira: z.string().optional() }),
     output: z.object({ state: z.string() }),
@@ -122,7 +136,7 @@ function detail(t: Ticket): string {
     `${t.id}: ${t.title}`,
     `State: ${t.state}${t.claim ? ` (claimed for ${t.claim.station} by ${t.claim.threadId})` : ""}${t.rework ? " [rework]" : ""}`,
     `Kind: ${t.kind ?? "code"}`,
-    `Repo: ${t.repo}`,
+    `Repo: ${t.repo} (tag ${repoTagOf(t)}${t.projectTag ? `, project ${t.projectTag}` : ""})`,
     t.jira ? `Jira: ${t.jira}` : "",
     t.builderThreadId ? `Builder: ${t.builderThreadId}` : "",
     "",
@@ -141,7 +155,8 @@ function detail(t: Ticket): string {
 const usage = `Usage:
   bb factory list [--json]
   bb factory show <id> [--json]
-  bb factory add <title> --repo <path> [--kind <${KINDS.join("|")}>] [--jira <KEY>] [--body <text>]
+  bb factory add <title> --repo <path> [--kind <${KINDS.join("|")}>] [--jira <KEY>] [--body <text>] [--project <tag>]
+  bb factory models [<id>]                 read-only: model and effort per stage (column defaults, or resolved for one ticket)
   bb factory edit <id> [--title <text>] [--body <text>] [--repo <path>] [--jira <KEY>]  change a ticket no worker holds
   bb factory dispatch <id>                 claim the next station and start its worker thread
   bb factory evidence <id> --cmd "<command>"  worker/verifier: run the command yourself first, then record that tool call as evidence
@@ -158,6 +173,7 @@ const usage = `Usage:
   bb factory foreman                       show the Foreman (the plugin re-creates it when needed)
   bb factory note [--set "<text>"]         show or set the Foreman's handoff note (max ${NOTE_LINES} lines; injected in its next session)
 
+Only the human changes model and effort settings, on the Factory board.
 Only the human answers Needs human cards, marks outputs final, reloads the plugin and clears the Foreman, on the Factory board.
 
 Ready tickets start by themselves (at most the pool size of active workers; set it with "bb factory pool <n>"; no new starts at ${NEEDS_LIMIT} Needs human cards).
@@ -190,6 +206,17 @@ export default async function plugin(bb: BbPluginApi) {
     await bb.storage.kv.set("poolSize", (pool = n));
     void pump(); // a bigger pool starts waiting tickets now
     return n;
+  };
+
+  let models: ModelSettings = (await bb.storage.kv.get<ModelSettings>("modelSettings")) ?? structuredClone(DEFAULT_MODELS);
+  const setModel = async (a: z.infer<typeof rpcContract.set_model.input>) => {
+    if (a.scope === "ticket") await store.ticket(a.key, (t) => (applySetting(models, t, "ticket", a.key, a.stage, a.field, a.value), t.log.push({ at: Date.now(), text: `${a.stage} ${a.field} set to ${a.value ?? "inherit"}` })));
+    else {
+      const next = structuredClone(models);
+      applySetting(next, null, a.scope, a.key, a.stage, a.field, a.value);
+      await bb.storage.kv.set("modelSettings", (models = next));
+      bb.realtime.publish(CHANGED, {});
+    }
   };
 
   let holders = new Set<string>();
@@ -306,17 +333,20 @@ export default async function plugin(bb: BbPluginApi) {
         .filter((s) => t.repo === s.path || t.repo.startsWith(s.path.endsWith("/") ? s.path : `${s.path}/`))
         .sort((a, b) => b.path.length - a.path.length)[0];
       if (owner === undefined) throw new Error(`No bb project contains ${t.repo}. Add it with \`bb project add\`.`);
+      const want = resolve(models, t, station);
       const thread = await bb.sdk.threads.spawn({
         projectId: owner.id,
         environment: { type: "host", hostId: host.id, workspace: { type: "unmanaged", path: t.repo } },
         title: `${t.id} ${station}: ${t.title}`,
         prompt: brief(t, station),
         pluginMetadata: { ticket: t.id, station },
+        model: want.model,
+        reasoningLevel: want.effort,
         ...(foreman ? { parentThreadId: foreman, parentNotifications: "stuck" as const } : {}),
       });
       await store.ticket(id, (x) => {
         if (x.claim?.threadId === pending) x.claim.threadId = thread.id;
-        x.log.push({ at: Date.now(), text: `${station} worker ${thread.id} started` });
+        x.log.push({ at: Date.now(), text: `${station} worker ${thread.id} started (${chip(want)})` });
       });
       return thread.id;
     } catch (e) {
@@ -549,7 +579,7 @@ export default async function plugin(bb: BbPluginApi) {
       if (th) threads[threadId] = { status: th.archivedAt ? "archived" : th.status, title: th.title };
     }));
     const waits = Object.fromEntries(board.tickets.flatMap((t) => { const w = t.state === "Shipping" ? waitsOn(t) : null; return w ? [[t.id, w]] : []; }));
-    return { tickets: board.tickets, foremanThreadId: await getForeman(), leaseMs, threads, waits, limits: { pool, active: activeCount(board), needs: NEEDS_LIMIT } };
+    return { tickets: board.tickets, foremanThreadId: await getForeman(), leaseMs, threads, waits, limits: { pool, active: activeCount(board), needs: NEEDS_LIMIT }, models };
   }
 
   {
@@ -575,6 +605,7 @@ export default async function plugin(bb: BbPluginApi) {
       const file = await insideRoot(storageRootPath, e.logPath);
       return { text: (await readFile(file, "utf8")).slice(-200_000) };
     },
+    set_model: async (a, ctx) => (human(ctx), await setModel(a), { ok: true }),
     foreman_open: async () => ({ threadId: await ensureForeman() }),
     handoff: async (_, ctx) => (human(ctx), { threadId: await handoffForeman() }),
     reload: async (_, ctx) => {
@@ -632,7 +663,8 @@ export default async function plugin(bb: BbPluginApi) {
     commands: [
       { name: "list", summary: "List tickets", usage: "bb factory list [--json]" },
       { name: "show", summary: "Show one ticket with its evidence", usage: "bb factory show <id> [--json]" },
-      { name: "add", summary: "Add a Ready ticket", usage: `bb factory add <title> --repo <path> [--kind <${KINDS.join("|")}>] [--jira <KEY>] [--body <text>]` },
+      { name: "add", summary: "Add a Ready ticket", usage: `bb factory add <title> --repo <path> [--kind <${KINDS.join("|")}>] [--jira <KEY>] [--body <text>] [--project <tag>]` },
+      { name: "models", summary: "Read-only: model and effort per stage for the columns or one ticket", usage: "bb factory models [<id>] [--json]" },
       { name: "edit", summary: "Change a ticket no worker holds", usage: "bb factory edit <id> [--title <text>] [--body <text>] [--repo <path>] [--jira <KEY>]" },
       { name: "dispatch", summary: "Claim the next station and start its worker", usage: "bb factory dispatch <id>" },
       { name: "evidence", summary: "Record a finished tool call from your own thread as evidence", usage: "bb factory evidence <id> --cmd <command>" },
@@ -669,7 +701,7 @@ export default async function plugin(bb: BbPluginApi) {
             return ok(t, `${detail(t)}\n\nLog:\n${t.log.map((l) => `  ${new Date(l.at).toLocaleTimeString()} ${l.text}`).join("\n")}`);
           }
           case "add": {
-            const f = flags(args, ["repo", "jira", "body", "kind"]);
+            const f = flags(args, ["repo", "jira", "body", "kind", "project"]);
             const title = [id ?? "", ...f.rest].join(" ").trim();
             if (title === "" || f.one("repo") === "") break;
             const repo = await checkRepo(f.one("repo"));
@@ -679,7 +711,7 @@ export default async function plugin(bb: BbPluginApi) {
             if (projectId === undefined) throw new Error("No project for this ticket.");
             const t = await store.write((b) => {
               const t: Ticket = {
-                id: `F-${b.nextId++}`, title, kind, body: f.one("body"), jira: f.one("jira") || null, repo, projectId, state: "Ready",
+                id: `F-${b.nextId++}`, title, kind, body: f.one("body"), jira: f.one("jira") || null, repo, ...(f.one("project") ? { projectTag: f.one("project") } : {}), projectId, state: "Ready",
                 claim: null, builderThreadId: null, rework: false, attempts: 0, handoff: "", summary: null, evidence: [], needs: null, outputs: [],
                 log: [{ at: now, text: "added" }],
               };
@@ -687,6 +719,12 @@ export default async function plugin(bb: BbPluginApi) {
               return t;
             });
             return ok(t, `Added ${line(t, now)}`);
+          }
+          case "models": {
+            const t = id === undefined ? undefined : (await store.read()).tickets.find((x) => x.id === id.toUpperCase());
+            if (id !== undefined && t === undefined) return { exitCode: 1, stderr: `No ticket ${id}.` };
+            const rows = STAGES.map((st) => ({ stage: st, ...(t ? resolve(models, t, st) : { ...models.column[st], from: { model: "column", effort: "column" } }) }));
+            return ok(rows, rows.map((r) => `${r.stage.padEnd(7)} ${chip(r)}  (model from ${r.from.model}, effort from ${r.from.effort})`).join("\n"));
           }
           case "plan": {
             const f = flags(args, ["repo", "body"]);

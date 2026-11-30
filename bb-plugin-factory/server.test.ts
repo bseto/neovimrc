@@ -171,3 +171,42 @@ test("handoff and reload are human-only; handoff waits for the note, then clears
   assert.equal((await run(["note", "--set", "watch F-2"], { threadId: "fore" })).exitCode, 0);
   assert.equal((await run(["note"], {})).stdout, "watch F-2");
 });
+
+test("models: add --project tags the ticket; settings change only through the board RPC; the CLI reads", async () => {
+  const { harness, run, bb } = await host();
+  const added = await run(["add", "x", "--repo", "/tmp", "--project", "backfill-v2", "--json"], { projectId: "p" });
+  assert.equal(JSON.parse(added.stdout ?? "").projectTag, "backfill-v2");
+  const set = { scope: "repo", key: "r", stage: "build", field: "model", value: "claude-opus-5-5" };
+  await assert.rejects(harness.behavior.callRpc("set_model", set, { experimental_caller: { kind: "plugin", pluginId: "x" } }), /board/);
+  await assert.rejects(harness.behavior.callRpc("set_model", { ...set, value: "gpt-4" }), /Model must be/);
+  await harness.behavior.callRpc("set_model", set);
+  await harness.behavior.callRpc("set_model", { scope: "ticket", key: "F-1", stage: "build", field: "effort", value: "high" });
+  const shown = JSON.parse((await run(["models", "F-1", "--json"])).stdout ?? "") as { stage: string; model: string; effort: string; from: { model: string; effort: string } }[];
+  assert.deepEqual(shown.find((r) => r.stage === "build"), { stage: "build", model: "claude-opus-5-5", effort: "high", from: { model: "repo", effort: "ticket" } });
+  assert.match((await run(["models", "set"])).stderr ?? "", /No ticket/);
+  const stored = await bb.storage.kv.get<{ repos: Record<string, unknown> }>("modelSettings");
+  assert.ok(stored?.repos.r);
+});
+
+test("dispatch passes the resolved model and effort to threads.spawn", async () => {
+  const spawned: Record<string, unknown>[] = [];
+  const { bb, harness } = createFakePluginHost({
+    pluginId: "factory",
+    sdk: {
+      hosts: { list: async () => [{ id: "h", status: "connected" }] },
+      projects: { list: async () => [{ id: "p", kind: "git", sources: [{ path: "/r" }] }] },
+      threads: { spawn: async (a: Record<string, unknown>) => (spawned.push(a), { id: "thr_1" }), send: async () => ({}), get: async () => ({ archivedAt: null, status: "idle" }), update: async () => ({}) },
+    },
+  });
+  const t: Ticket = {
+    id: "F-1", title: "t", body: "", jira: null, repo: "/r", projectId: "p", state: "Ready", parked: true, projectTag: "backfill-v2",
+    claim: null, builderThreadId: null, rework: false, attempts: 0, handoff: "", summary: null, evidence: [], needs: null, outputs: [], log: [],
+  };
+  await bb.storage.kv.set("board", { nextId: 2, tickets: [t] } satisfies Board);
+  await bb.storage.kv.set("foremanThreadId", "fore");
+  await bb.storage.kv.set("modelSettings", { ...structuredClone((await import("./lib/models.ts")).DEFAULT_MODELS), projects: { "r/backfill-v2": { build: { effort: "high" } } } });
+  await plugin(bb);
+  await harness.behavior.callRpc("dispatch", { id: "F-1" });
+  assert.equal(spawned[0].model, "claude-sonnet-5-5");
+  assert.equal(spawned[0].reasoningLevel, "high");
+});

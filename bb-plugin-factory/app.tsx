@@ -8,8 +8,11 @@ import { Icon } from "@/components/ui/icon";
 import { Input } from "@/components/ui/input";
 import { cn } from "@/lib/utils";
 import { artifactHref, stampAt } from "./lib/stamp";
+import { chip, EFFORTS, MODELS, modelLabel, projectKey, repoTagOf, resolve, STAGE_LABEL, STAGES } from "./lib/models";
+import type { Stage } from "./lib/models";
 import { useIsCompactViewport } from "@/components/ui/hooks/use-compact-viewport";
 
+const COL_STAGE: Partial<Record<string, Stage>> = { Plan: "plan", Build: "build", Verify: "verify", Shipping: "ship" };
 const COLUMNS = ["Plan", "Ready", "Build", "Verify", "Needs human", "Shipping", "Done"] as const;
 
 function useFactory() {
@@ -175,7 +178,8 @@ function CopyText({ text }: { text: string }) {
   );
 }
 
-function TicketCard({ t, s, now, act }: { t: Ticket; s: FactoryState; now: number; act: Actions }) {
+function TicketCard({ t, s, now, act, openModels }: { t: Ticket; s: FactoryState; now: number; act: Actions; openModels: (t: Target) => void }) {
+  const stage = stageOf(t);
   const navigate = useBbNavigate();
   const [open, setOpen] = useState(t.state === "Needs human");
   const [showEvidence, setShowEvidence] = useState(false);
@@ -202,6 +206,13 @@ function TicketCard({ t, s, now, act }: { t: Ticket; s: FactoryState; now: numbe
         </span>
         <span className="w-full truncate font-semibold leading-snug text-foreground">{headline(t, s)}</span>
       </button>
+      <div className="flex min-w-0 flex-wrap items-center gap-1 text-[10px]">
+        <span className="inline-flex overflow-hidden rounded border border-border">
+          <span className="px-1.5 py-0.5">{repoTagOf(t)}</span>
+          {t.projectTag ? <span className="border-l border-border bg-muted px-1.5 py-0.5">{t.projectTag}</span> : null}
+        </span>
+        {stage ? <span className="text-muted-foreground" title={t.models?.[stage] ? "Ticket override" : "Resolved: ticket > project > repo > column"}>{chip(resolve(s.models, t, stage))}{t.models?.[stage] ? " · override" : ""}</span> : null}
+      </div>
       {href !== null && (t.state === "Done" || t.state === "Archived") ? (
         <a href={href} target="_blank" rel="noreferrer" className="w-fit text-[11px] font-medium text-primary hover:underline" onClick={(e) => e.stopPropagation()}>Open artifact ↗</a>
       ) : null}
@@ -263,6 +274,9 @@ function TicketCard({ t, s, now, act }: { t: Ticket; s: FactoryState; now: numbe
           ) : null}
           {editing && canEdit ? <EditForm t={t} act={act} done={() => setEditing(false)} /> : null}
           <div className="flex flex-wrap gap-1.5">
+            <Button size="sm" variant="ghost" className="h-auto px-1 py-0.5 text-[11px]" onClick={() => openModels({ kind: "ticket", id: t.id })}>
+              <Icon name="SlidersHorizontal" className="size-3" /> Model
+            </Button>
             {canEdit && !editing ? (
               <Button size="sm" variant="ghost" className="h-auto px-1 py-0.5 text-[11px]" onClick={() => setEditing(true)}>
                 <Icon name="Pencil" className="size-3" /> Edit
@@ -292,8 +306,101 @@ function TicketCard({ t, s, now, act }: { t: Ticket; s: FactoryState; now: numbe
   );
 }
 
+type Target = { kind: "column"; stages: Stage[]; title: string } | { kind: "repo"; key: string } | { kind: "project"; key: string } | { kind: "ticket"; id: string };
+/** The stage a ticket's column maps to; Ready tickets will start Build. Other columns have no setting. */
+const stageOf = (t: Ticket): Stage | null => ({ Plan: "plan", Ready: "build", Build: "build", Verify: "verify", Shipping: "ship" } as Record<string, Stage>)[t.state] ?? null;
+const SELECT = "min-h-8 w-full rounded-md border border-input bg-background px-2 py-1 text-xs";
+
+/** Side drawer: per-stage model and effort for a column, repo, project or ticket. Blank means inherit. Only the human edits it here. */
+function SettingsDrawer({ s, target, rpc, report, refetch, close }: { s: FactoryState; target: Target; rpc: ReturnType<typeof useRpc<typeof rpcContract>>; report: (e: unknown) => void; refetch: () => void; close: () => void }) {
+  const t = target.kind === "ticket" ? s.tickets.find((x) => x.id === target.id) : undefined;
+  const own = (st: Stage) => (target.kind === "column" ? s.models.column[st] : target.kind === "repo" ? s.models.repos[target.key]?.[st] : target.kind === "project" ? s.models.projects[target.key]?.[st] : t?.models?.[st]) ?? {};
+  const stages = target.kind === "column" ? target.stages : STAGES;
+  const scope = target.kind;
+  const key = target.kind === "column" ? "" : target.kind === "ticket" ? target.id : target.key;
+  const title = target.kind === "column" ? target.title : target.kind === "ticket" ? `${target.id} ${t?.title ?? ""}` : target.key;
+  const set = (stage: Stage, field: "model" | "effort", value: string) => void rpc.call("set_model", { scope, key, stage, field, value: value === "" ? null : value }).then(refetch, report);
+  return (
+    <>
+      <div className="fixed inset-0 z-40 bg-black/50" onClick={close} />
+      <aside role="dialog" aria-label="Model and effort" className="cos-board fixed inset-y-0 right-0 z-50 flex w-[420px] max-w-full flex-col border-l border-border bg-background shadow-xl">
+        <div className="flex items-start gap-2 border-b border-border px-4 py-3">
+          <div className="min-w-0">
+            <div className="cos-sec">{scope === "column" ? "Column defaults" : `${scope} defaults`}</div>
+            <h3 className="truncate text-base font-semibold">{title}</h3>
+          </div>
+          <Button size="sm" variant="ghost" className="ml-auto" aria-label="Close" onClick={close}><Icon name="X" className="size-4" /></Button>
+        </div>
+        <div className="flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto px-4 py-3">
+          <div className="grid grid-cols-[64px_minmax(0,1.3fr)_minmax(0,1fr)] gap-2 text-[11px] text-muted-foreground"><span>Stage</span><span>Model</span><span>Effort</span></div>
+          {stages.map((st) => {
+            const o = own(st);
+            const r = t ? resolve(s.models, t, st) : null;
+            return (
+              <div key={st} className="flex flex-col gap-1 border-t border-border pt-2">
+                <div className="grid grid-cols-[64px_minmax(0,1.3fr)_minmax(0,1fr)] items-center gap-2">
+                  <span className="text-sm font-semibold">{STAGE_LABEL[st]}</span>
+                  <select aria-label={`${STAGE_LABEL[st]} model`} className={SELECT} value={o.model ?? ""} onChange={(e) => set(st, "model", e.target.value)}>
+                    {scope === "column" ? null : <option value="">Inherit</option>}
+                    {MODELS.map((m) => <option key={m} value={m}>{modelLabel(m)}</option>)}
+                  </select>
+                  <select aria-label={`${STAGE_LABEL[st]} effort`} className={SELECT} value={o.effort ?? ""} onChange={(e) => set(st, "effort", e.target.value)}>
+                    {scope === "column" ? null : <option value="">Inherit</option>}
+                    {EFFORTS.map((x) => <option key={x} value={x}>{x}</option>)}
+                  </select>
+                </div>
+                {r ? <span className="pl-[72px] text-[11px] text-muted-foreground">{chip(r)} · model from {r.from.model}, effort from {r.from.effort}</span> : null}
+              </div>
+            );
+          })}
+          <div className="mt-2 flex flex-col gap-1">
+            <span className="cos-sec">Which setting wins</span>
+            <div className="flex flex-wrap items-center gap-1 text-[11px]">
+              {["ticket", "project", "repo", "column"].map((l, i) => (
+                <span key={l} className="flex items-center gap-1">
+                  {i ? <span className="text-muted-foreground">›</span> : null}
+                  <span className={cn("rounded px-1.5 py-0.5", l === scope ? "bg-primary font-medium text-primary-foreground" : "border border-border text-muted-foreground")}>{l}</span>
+                </span>
+              ))}
+            </div>
+          </div>
+        </div>
+        <div className="flex justify-end border-t border-border px-4 py-3"><Button size="sm" onClick={close}>Done</Button></div>
+      </aside>
+    </>
+  );
+}
+
+/** Footer: one button per repo tag and project tag, with ticket counts. A dot means custom defaults. */
+function ReposStrip({ s, open }: { s: FactoryState; open: (t: Target) => void }) {
+  const live = s.tickets.filter((t) => t.state !== "Archived" && t.state !== "Dropped");
+  const repos = [...new Set(live.map(repoTagOf))].sort();
+  const dot = <span title="Has custom defaults" className="inline-block size-1.5 bg-primary" />;
+  return (
+    <footer className="mt-3 flex flex-wrap items-center gap-2 border-t border-border pt-3 text-xs">
+      <span className="cos-sec">Repos &amp; projects</span>
+      <Button size="sm" variant="outline" onClick={() => open({ kind: "column", stages: [...STAGES], title: "All columns" })}>Column defaults</Button>
+      {repos.map((r) => {
+        const projects = [...new Set(live.filter((t) => repoTagOf(t) === r && t.projectTag).map((t) => t.projectTag!))].sort();
+        return (
+          <span key={r} className="inline-flex items-stretch overflow-hidden rounded-md border border-border">
+            <button type="button" className="flex items-center gap-1.5 bg-secondary px-2 py-1 hover:bg-state-hover" onClick={() => open({ kind: "repo", key: r })}>
+              <Icon name="Folder" className="size-3" />{r}<span className="text-muted-foreground">{live.filter((t) => repoTagOf(t) === r).length}</span>{s.models.repos[r] ? dot : null}
+            </button>
+            {projects.map((p) => (
+              <button key={p} type="button" className="flex items-center gap-1.5 border-l border-border bg-muted px-2 py-1 hover:bg-state-hover" onClick={() => open({ kind: "project", key: projectKey(r, p) })}>
+                {p}<span className="text-muted-foreground">{live.filter((t) => repoTagOf(t) === r && t.projectTag === p).length}</span>{s.models.projects[projectKey(r, p)] ? dot : null}
+              </button>
+            ))}
+          </span>
+        );
+      })}
+    </footer>
+  );
+}
+
 // Columns keep a readable width; a narrow screen scrolls sideways instead of squeezing six columns.
-function BoardView({ s, now, act, showArchived }: { s: FactoryState; now: number; act: Actions; showArchived: boolean }) {
+function BoardView({ s, now, act, showArchived, openModels }: { s: FactoryState; now: number; act: Actions; showArchived: boolean; openModels: (t: Target) => void }) {
   return (
     <div className="cos-board -mx-4 flex snap-x snap-mandatory items-start gap-3 overflow-x-auto px-4 pb-2 md:mx-0 md:px-0">
       <style>{BOARD_CSS}</style>
@@ -306,7 +413,15 @@ function BoardView({ s, now, act, showArchived }: { s: FactoryState; now: number
               <span className={items.length === 0 ? "[writing-mode:vertical-rl]" : undefined}>{col}</span>
               <span className="rounded-full bg-muted px-1.5 text-muted-foreground">{count}</span>
             </h2>
-            {items.map((t) => <TicketCard key={t.id} t={t} s={s} now={now} act={act} />)}
+            {COL_STAGE[col] && items.length > 0 ? (
+              <div className="flex items-center gap-1 px-1 text-[11px] text-muted-foreground">
+                <span className="rounded border border-border px-1.5 py-0.5 text-foreground">{chip(s.models.column[COL_STAGE[col]!])}</span>
+                <button type="button" aria-label={`${col} model and effort`} className="ml-auto rounded p-1 hover:bg-state-hover" onClick={() => openModels({ kind: "column", stages: [COL_STAGE[col]!], title: col })}>
+                  <Icon name="SlidersHorizontal" className="size-3.5" />
+                </button>
+              </div>
+            ) : null}
+            {items.map((t) => <TicketCard key={t.id} t={t} s={s} now={now} act={act} openModels={openModels} />)}
           </section>
         );
       })}
@@ -413,6 +528,7 @@ function FactoryPage() {
   const [tab, setTab] = useState<"board" | "floor">("board");
   const [chatId, setChatId] = useState<string | null>(null);
   const [showArchived, setShowArchived] = useState(false);
+  const [models, setModels] = useState<Target | null>(null);
   const [busy, setBusy] = useState<"handoff" | "reload" | null>(null);
   const run = (k: "handoff" | "reload") => {
     setBusy(k);
@@ -466,12 +582,14 @@ function FactoryPage() {
               No tickets. Ask the Foreman, or run <code>bb factory add "Title" --repo &lt;path&gt;</code>.
             </p>
           ) : tab === "board" ? (
-            <BoardView s={data} now={now} act={act} showArchived={showArchived} />
+            <BoardView s={data} now={now} act={act} showArchived={showArchived} openModels={setModels} />
           ) : (
             <FloorView s={data} now={now} />
           )}
         </div>
+        {data !== null && data.tickets.length > 0 ? <ReposStrip s={data} open={setModels} /> : null}
       </div>
+      {models !== null && data !== null ? <SettingsDrawer s={data} target={models} rpc={rpc} report={report} refetch={refetch} close={() => setModels(null)} /> : null}
       {chatId === null ? null : (
         // Non-modal: the board behind stays visible. Bottom sheet on a phone, floating box otherwise.
         <div role="dialog" aria-label="Foreman chat" className={cn("fixed z-50 flex flex-col overflow-hidden border border-border bg-background shadow-xl", compact ? "inset-x-0 bottom-0 h-[75dvh] rounded-t-xl" : "bottom-4 right-4 h-[600px] max-h-[80vh] w-[440px] max-w-[calc(100vw-2rem)] rounded-xl")}>

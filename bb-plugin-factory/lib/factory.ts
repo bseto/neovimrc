@@ -43,6 +43,12 @@ export type Ticket = {
   /** Missing on old tickets: treated as code. */
   kind?: Kind;
   repo: string;
+  /** Tag for model defaults; missing: the folder name of `repo`. */
+  repoTag?: string;
+  /** Optional sub-tag of the repo, e.g. backfill-v2. */
+  projectTag?: string;
+  /** Per-stage model and effort overrides. They win over project, repo and column defaults. */
+  models?: import("./models.ts").Stages;
   projectId: string;
   state: State;
   claim: Claim | null;
