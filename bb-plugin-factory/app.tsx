@@ -995,16 +995,24 @@ function AgentPanel({ t, s, plan, act, rpc, report, refetch }: { t: Ticket; s: F
   );
 }
 
-function TicketWindow({ s, id, act, rpc, report, refetch, compact, open, items, close }: { s: FactoryState; id: string; act: Actions; rpc: Rpc; report: (e: unknown) => void; refetch: () => void; compact: boolean; open: (id: string) => void; items: (id: string) => void; close: () => void }) {
-  const t = s.tickets.find((x) => x.id === id);
+/** Focuses X when the dialog opens for an id; Escape calls the latest close. App passes a new close each render, so a dep on it would steal focus on every board refresh. */
+function useDialogClose(id: string, close: () => void) {
   const closeRef = useRef<HTMLButtonElement>(null);
-  const [editing, setEditing] = useState(false);
+  const onClose = useRef(close);
+  onClose.current = close;
+  useEffect(() => closeRef.current?.focus(), [id]);
   useEffect(() => {
-    closeRef.current?.focus();
-    const esc = (e: KeyboardEvent) => { if (e.key === "Escape") close(); };
+    const esc = (e: KeyboardEvent) => { if (e.key === "Escape") onClose.current(); };
     window.addEventListener("keydown", esc);
     return () => window.removeEventListener("keydown", esc);
-  }, [close, id]);
+  }, []);
+  return closeRef;
+}
+
+function TicketWindow({ s, id, act, rpc, report, refetch, compact, open, items, close }: { s: FactoryState; id: string; act: Actions; rpc: Rpc; report: (e: unknown) => void; refetch: () => void; compact: boolean; open: (id: string) => void; items: (id: string) => void; close: () => void }) {
+  const t = s.tickets.find((x) => x.id === id);
+  const closeRef = useDialogClose(id, close);
+  const [editing, setEditing] = useState(false);
   if (t === undefined) return null;
   const col = t.state === "Dropped" ? "Done" : t.state;
   const plan = s.tickets.find((p) => p.id === t.planId) ?? s.tickets.find((p) => p.items?.includes(t.id));
@@ -1241,13 +1249,7 @@ function ItemsPage({ s, id, act, rpc, report, refetch, compact, open, close }: {
   const [edits, setEdits] = useState<Record<string, DraftForm>>({});
   const [busy, setBusy] = useState(false);
   const [msg, setMsg] = useState<{ ok: boolean; text: string } | null>(null);
-  const closeRef = useRef<HTMLButtonElement>(null);
-  useEffect(() => {
-    closeRef.current?.focus();
-    const esc = (e: KeyboardEvent) => { if (e.key === "Escape") close(); };
-    window.addEventListener("keydown", esc);
-    return () => window.removeEventListener("keydown", esc);
-  }, [close, id]);
+  const closeRef = useDialogClose(id, close);
   if (plan === undefined) return null;
   const drafts = plan.drafts ?? [];
   // The graph shows unsaved dependency edits too, so a cycle shows before the save.
