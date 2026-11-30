@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { mkdtemp, mkdir, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { artifactHref, stampAt } from "./stamp.ts";
+import { artifactIndex, stampAt } from "./stamp.ts";
 import { addOutput, addPlanTickets, HUMAN_ONLY, MASKED, applyStall, proposePlan, claim, decide, DROP, insideRoot, makeSummary, markOutput, nextDispatches, raiseNeeds, reject, serialStore, setArchived, settle, stallStep, submit, waitsOn, type Board, type Ticket } from "./factory.ts";
 
 const ticket = (): Ticket => ({
@@ -331,8 +331,6 @@ test("archive and unarchive: only Done <-> Archived; the card link skips none ou
   assert.throws(() => setArchived(t, true, 3), /only a Done or Dropped ticket/);
   assert.equal(setArchived(t, false, 4), "Done");
   assert.throws(() => setArchived(t, false, 5), /only a Archived ticket/);
-  assert.equal(artifactHref({ repo: "/r", outputs: [{ kind: "none", link: "" }] }), null);
-  assert.equal(artifactHref({ repo: "/r", outputs: [{ kind: "pr", link: "https://github.com/a/b/pull/1" }] }), "https://github.com/a/b/pull/1");
-  assert.equal(artifactHref({ repo: "/r", outputs: [{ kind: "doc", link: "bb-plugin-factory/p/docs/F-1-x.md" }] }), "file:///r/bb-plugin-factory/p/docs/F-1-x.md");
-  assert.equal(artifactHref({ repo: "/r", outputs: [{ kind: "doc", link: "/r/bb-plugin-factory/r/docs/F-1-x.md" }] }), "file:///r/bb-plugin-factory/r/docs/F-1-x.md");
+  assert.equal(artifactIndex({ outputs: [{ kind: "none", link: "" }] }), -1);
+  assert.equal(artifactIndex({ outputs: [{ kind: "jira", link: "DB-1" }, { kind: "doc", link: "bb-plugin-factory/p/docs/F-1-x.md" }] }), 1);
 });

@@ -1,13 +1,13 @@
 // Factory v2 page: a Board of tickets by state, and a Floor of pixel villagers at their stations.
 import { useCallback, useEffect, useState } from "react";
 import type { CSSProperties, ReactNode } from "react";
-import { definePluginApp, ThreadChat, useBbNavigate, useRealtime, useRpc } from "@get-bb/plugin-sdk/app";
+import { definePluginApp, Markdown, ThreadChat, useBbNavigate, useRealtime, useRpc } from "@get-bb/plugin-sdk/app";
 import type { FactoryState, Output, rpcContract, Ticket } from "./server";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { Input } from "@/components/ui/input";
 import { cn } from "@/lib/utils";
-import { archivedFrom, artifactHref, stampAt } from "./lib/stamp";
+import { archivedFrom, artifactIndex, stampAt } from "./lib/stamp";
 import { chip, EFFORTS, MODELS, modelLabel, projectKey, repoTagOf, resolve, STAGE_LABEL, STAGES } from "./lib/models";
 import type { Stage } from "./lib/models";
 import { useIsCompactViewport } from "@/components/ui/hooks/use-compact-viewport";
@@ -211,7 +211,8 @@ function TicketCard({ t, s, now, act, openModels }: { t: Ticket; s: FactoryState
   const [open, setOpen] = useState(t.state === "Needs human");
   const [showEvidence, setShowEvidence] = useState(false);
   const [showHandoff, setShowHandoff] = useState(false);
-  const href = artifactHref(t);
+  const art = artifactIndex(t);
+  const workers = [...new Set([t.builderThreadId, t.claim?.threadId, ...t.evidence.map((e) => e.threadId)])].filter((x): x is string => !!x && !x.startsWith("pending-"));
   const [editing, setEditing] = useState(false);
   const canEdit = t.claim === null && (t.state === "Ready" || t.state === "Needs human" || (t.parked === true && t.state !== "Done" && t.state !== "Archived" && t.state !== "Dropped"));
   const canDispatch = (t.state === "Plan" || t.state === "Ready" || t.state === "Verify") && t.claim === null;
@@ -243,10 +244,17 @@ function TicketCard({ t, s, now, act, openModels }: { t: Ticket; s: FactoryState
         {stage ? <span className="text-muted-foreground" title="Resolved: ticket > project > repo > column">{chip(resolve(s.models, t, stage))}</span> : null}
       </div>
       {t.claim ? <div className="fx-bar" title={`${t.claim.station} station`}><i style={{ width: `${({ plan: 33, build: 66, verify: 100 } as const)[t.claim.station]}%` }} /></div> : null}
-      {href !== null && (t.state === "Done" || t.state === "Archived") ? (
-        <a href={href} target="_blank" rel="noreferrer" className="w-fit text-[11px] font-medium text-primary hover:underline" onClick={(e) => e.stopPropagation()}>Open artifact ↗</a>
+      {art >= 0 && (t.state === "Done" || t.state === "Archived") ? <OutputLink t={t} i={art} act={act} label="Open artifact" /> : null}
+      {t.outputs.length ? (
+        <div className="flex min-w-0 flex-wrap items-center gap-1">
+          {t.outputs.map((o, i) => (
+            <span key={i} className="contents">
+              <OutputChip o={o} />
+              {o.kind === "commit" ? <button type="button" className="text-[10px] font-medium text-primary hover:underline" onClick={() => act.view(t.id, i)}>View commit</button> : null}
+            </span>
+          ))}
+        </div>
       ) : null}
-      {t.outputs.length ? <div className="flex min-w-0 flex-wrap gap-1">{t.outputs.map((o, i) => <OutputChip key={i} o={o} />)}</div> : null}
       {open ? (
         <div className="flex min-w-0 flex-col gap-2 border-t border-border pt-2">
           {t.summary?.bullets.length ? (
@@ -294,12 +302,26 @@ function TicketCard({ t, s, now, act, openModels }: { t: Ticket; s: FactoryState
               Mark {o.kind} {o.kind === "pr" ? "applied" : o.kind === "jira" ? "posted" : "done"}
             </Button>
           )))}
-          {t.handoff ? (
+          {t.handoff || t.outputs.length || t.evidence.length || workers.length ? (
             <div>
               <button type="button" aria-expanded={showHandoff} onClick={() => setShowHandoff(!showHandoff)} className="cos-sec hover:underline">
                 {showHandoff ? "▾" : "▸"} Handoff details
               </button>
-              {showHandoff ? <div className="mt-1 whitespace-pre-wrap break-words text-[11px] leading-relaxed text-muted-foreground">{t.handoff}</div> : null}
+              {showHandoff ? (
+                <div className="mt-1 flex flex-col gap-1.5">
+                  <div className="whitespace-pre-wrap break-words text-[11px] leading-relaxed text-muted-foreground">{t.handoff || "No handoff note."}</div>
+                  {t.outputs.some((o) => o.kind !== "none") ? <div className="cos-sec">Outputs</div> : null}
+                  {t.outputs.map((o, i) => (o.kind === "none" ? null : <OutputLink key={i} t={t} i={i} act={act} label={`${o.kind}: ${o.kind === "commit" ? o.link.slice(0, 7) : o.link.split("/").at(-1)}`} />))}
+                  {workers.length ? <div className="cos-sec">Workers</div> : null}
+                  {workers.map((w) => (
+                    <Button key={w} size="sm" variant="ghost" className="h-auto w-fit px-1 py-0.5 text-[11px]" onClick={() => navigate.toThread(w)}>
+                      <Icon name="UserRound" className="size-3" /> Open worker <span className="fx-mono text-muted-foreground">{s.threads[w]?.title ?? w}</span>
+                    </Button>
+                  ))}
+                  {t.evidence.length ? <div className="cos-sec">Evidence</div> : null}
+                  {t.evidence.length ? <ul className="space-y-0.5">{t.evidence.map((e) => <EvidenceRow key={e.id} t={t} e={e} />)}</ul> : null}
+                </div>
+              ) : null}
             </div>
           ) : null}
           {editing && canEdit ? <EditForm t={t} act={act} done={() => setEditing(false)} /> : null}
@@ -342,6 +364,42 @@ type Target = { kind: "column"; stages: Stage[]; title: string } | { kind: "repo
 /** The stage a ticket's column maps to; Ready tickets will start Build. Other columns have no setting. */
 const stageOf = (t: Ticket): Stage | null => ({ Plan: "plan", Ready: "build", Build: "build", Verify: "verify", Shipping: "ship" } as Record<string, Stage>)[t.state] ?? null;
 const SELECT = "min-h-8 w-full rounded-md border border-input bg-background px-2 py-1 text-xs";
+
+/** A link to one output: a web link opens in the browser; a file or commit opens the in-board viewer. */
+function OutputLink({ t, i, act, label }: { t: Ticket; i: number; act: Actions; label: string }) {
+  const o = t.outputs[i];
+  const cls = "w-fit max-w-full truncate text-left text-[11px] font-medium text-primary hover:underline";
+  if (/^https?:\/\//.test(o.link)) return <a href={o.link} target="_blank" rel="noreferrer" className={cls} onClick={(e) => e.stopPropagation()}>{label} ↗</a>;
+  return o.kind === "jira" ? <span className="text-[11px] text-muted-foreground">{label}</span> : <button type="button" className={cls} title={o.link} onClick={() => act.view(t.id, i)}>{label}</button>;
+}
+
+/** Side drawer that shows one output: Markdown formatted, other text and commits in monospace. */
+function OutputViewer({ id, index, close }: { id: string; index: number; close: () => void }) {
+  const rpc = useRpc<typeof rpcContract>();
+  const [v, setV] = useState<{ title: string; format: "markdown" | "text"; text: string } | null>(null);
+  const [err, setErr] = useState<string | null>(null);
+  useEffect(() => void rpc.call("output_view", { id, index }).then(setV, (e) => setErr(e instanceof Error ? e.message : String(e))), [rpc, id, index]);
+  return (
+    <>
+      <div className="fixed inset-0 z-40 bg-black/50" onClick={close} />
+      <aside role="dialog" aria-label="Output viewer" className="cos-board fixed inset-y-0 right-0 z-50 flex w-[720px] max-w-full flex-col border-l border-border bg-background shadow-xl">
+        <div className="flex items-start gap-2 border-b border-border px-4 py-3">
+          <div className="min-w-0">
+            <div className="cos-sec">{id} output</div>
+            <h3 className="truncate text-base font-semibold">{v?.title ?? (err ? "Cannot open" : "Loading…")}</h3>
+          </div>
+          <Button size="sm" variant="ghost" className="ml-auto" aria-label="Close" onClick={close}><Icon name="X" className="size-4" /></Button>
+        </div>
+        <div className="min-h-0 flex-1 overflow-auto px-4 py-3">
+          {err !== null ? <p role="alert" className="whitespace-pre-wrap text-sm text-destructive">{err}</p>
+            : v === null ? null
+            : v.format === "markdown" ? <Markdown content={v.text} />
+            : <pre className="whitespace-pre text-[11px] leading-snug">{v.text}</pre>}
+        </div>
+      </aside>
+    </>
+  );
+}
 
 /** Side drawer: per-stage model and effort for a column, repo, project or ticket. Blank means inherit. Only the human edits it here. */
 function SettingsDrawer({ s, target, rpc, report, refetch, close }: { s: FactoryState; target: Target; rpc: ReturnType<typeof useRpc<typeof rpcContract>>; report: (e: unknown) => void; refetch: () => void; close: () => void }) {
@@ -637,7 +695,7 @@ function FloorView({ s, now, rpc, report, refetch }: { s: FactoryState; now: num
 }
 
 
-type Actions = { archive: (id: string, archived: boolean) => void; edit: (id: string, f: Fields) => Promise<unknown>; dispatch: (id: string) => void; decide: (id: string, i: number) => void; mark: (id: string, i: number) => void };
+type Actions = { archive: (id: string, archived: boolean) => void; edit: (id: string, f: Fields) => Promise<unknown>; dispatch: (id: string) => void; decide: (id: string, i: number) => void; mark: (id: string, i: number) => void; view: (id: string, i: number) => void };
 
 function FactoryPage() {
   const { rpc, data, error, report, refetch } = useFactory();
@@ -646,6 +704,7 @@ function FactoryPage() {
   const [chatId, setChatId] = useState<string | null>(null);
   const [showArchived, setShowArchived] = useState(false);
   const [models, setModels] = useState<Target | null>(null);
+  const [view, setView] = useState<{ id: string; index: number } | null>(null);
   const [busy, setBusy] = useState<"handoff" | "reload" | null>(null);
   const run = (k: "handoff" | "reload") => {
     setBusy(k);
@@ -658,6 +717,7 @@ function FactoryPage() {
     dispatch: (id) => void rpc.call("dispatch", { id }).then(refetch, report),
     decide: (id, index) => void rpc.call("decide", { id, index }).then(refetch, report),
     mark: (id, index) => void rpc.call("mark", { id, index }).then(refetch, report),
+    view: (id, index) => setView({ id, index }),
   };
   return (
     <div className="fx h-full min-h-0 flex-1 overflow-hidden">
@@ -708,6 +768,7 @@ function FactoryPage() {
         {data !== null && data.tickets.length > 0 ? <ReposStrip s={data} open={setModels} /> : null}
       </div>
       {models !== null && data !== null ? <SettingsDrawer s={data} target={models} rpc={rpc} report={report} refetch={refetch} close={() => setModels(null)} /> : null}
+      {view === null ? null : <OutputViewer key={`${view.id}/${view.index}`} {...view} close={() => setView(null)} />}
       {chatId === null ? null : (
         // Non-modal: the board behind stays visible. Bottom sheet on a phone, floating box otherwise.
         <div role="dialog" aria-label="Foreman chat" className={cn("fixed z-50 flex flex-col overflow-hidden border border-border bg-background shadow-xl", compact ? "inset-x-0 bottom-0 h-[75dvh] rounded-t-xl" : "bottom-4 right-4 h-[600px] max-h-[80vh] w-[440px] max-w-[calc(100vw-2rem)] rounded-xl")}>

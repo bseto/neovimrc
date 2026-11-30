@@ -5,12 +5,9 @@ export function stampAt(t: { state: string; log: { at: number; text: string }[] 
   return (done ?? l.at(-1))?.at ?? null;
 }
 
-/** Where a Done or Archived card links: the first report, doc, PR or commit output. A file path links through the repo; none and jira give no link. */
-export function artifactHref(t: { repo: string; outputs: { kind: string; link: string }[] }): string | null {
-  const o = t.outputs.find((x) => x.kind !== "none" && x.kind !== "jira" && x.link !== "");
-  if (o === undefined) return null;
-  if (/^https?:\/\//.test(o.link)) return o.link;
-  return o.kind === "commit" ? null : `file://${o.link.startsWith("/") ? o.link : `${t.repo}/${o.link}`}`; // shortcut: a commit SHA has no URL without a remote; the chip still shows it
+/** The output a Done or Archived card opens: the first report, doc, PR or commit. -1 when none (none and jira do not count). */
+export function artifactIndex(t: { outputs: { kind: string; link: string }[] }): number {
+  return t.outputs.findIndex((x) => x.kind !== "none" && x.kind !== "jira" && x.link !== "");
 }
 
 /** The state an Archived ticket returns to: Dropped if it was archived from Dropped, else Done. */

@@ -33,6 +33,8 @@ export const rpcContract = defineRpcContract({
   dispatch: { input: z.object({ id: z.string() }), output: z.object({ threadId: z.string() }) },
   decide: { input: z.object({ id: z.string(), index: z.number().int().min(0) }), output: z.object({ state: z.string() }) },
   evidence_log: { input: z.object({ id: z.string(), evidenceId: z.string() }), output: z.object({ text: z.string() }) },
+  /** Reads one ticket output for the board viewer: a file under the repo or the factory docs folder, or a commit. */
+  output_view: { input: z.object({ id: z.string(), index: z.number().int().min(0) }), output: z.object({ title: z.string(), format: z.enum(["markdown", "text"]), text: z.string() }) },
   foreman_open: { input: z.null(), output: z.object({ threadId: z.string() }) },
   set_pool: { input: z.object({ size: z.number().int().min(1).max(50) }), output: z.object({ size: z.number() }) },
   archive: { input: z.object({ id: z.string(), archived: z.boolean() }), output: z.object({ state: z.string() }) },
@@ -72,6 +74,29 @@ const SELF = basename(import.meta.dirname) === "dist" ? dirname(import.meta.dirn
 export const RELOAD_COMMAND = `bb plugin build ${SELF} && bb plugin reload factory`;
 type Note = { text: string; at: number };
 const text = (t: string) => [{ type: "text" as const, mentions: [], text: t }];
+
+const MAX_VIEW_FILE = 1024 * 1024;
+const MAX_VIEW_COMMIT = 200 * 1024;
+type View = { title: string; format: "markdown" | "text"; text: string };
+
+/** Reads an output file. Refused unless its real path stays inside the repo or the docs folder (no `..` or symlink escape). */
+export async function readOutputFile(repo: string, docs: string, link: string): Promise<View> {
+  const path = isAbsolute(link) ? link : join(repo, link);
+  let file: string | undefined;
+  for (const root of [repo, docs]) file ??= await insideRoot(root, path).catch(() => undefined);
+  if (file === undefined) throw new Error(`Refused: ${link} is outside the ticket repo and the factory docs folder.`);
+  if ((await stat(file)).size > MAX_VIEW_FILE) throw new Error(`Refused: ${link} is over 1 MB.`);
+  return { title: basename(file), format: /\.(md|markdown)$/i.test(file) ? "markdown" : "text", text: await readFile(file, "utf8") };
+}
+
+/** `git show --stat --patch` for one commit, run in the ticket repo, capped at 200 KB. */
+export async function showCommit(repo: string, sha: string): Promise<View> {
+  if (!/^[0-9a-f]{7,40}$/i.test(sha)) throw new Error(`Refused: "${sha}" is not a commit sha (7 to 40 hex characters).`);
+  const r = await capture(["git", "show", "--stat", "--patch", "--no-color", sha, "--"], repo);
+  if (r.exitCode !== 0) throw new Error(`git show ${sha} failed: ${r.out.slice(0, 500)}`);
+  const cut = r.out.length > MAX_VIEW_COMMIT;
+  return { title: `commit ${sha.slice(0, 7)}`, format: "text", text: cut ? `${r.out.slice(0, MAX_VIEW_COMMIT)}\n[factory] output cut at 200 KB` : r.out };
+}
 
 /** Runs argv without a shell in `cwd`; returns the exit code and combined output (capped). */
 function capture(argv: string[], cwd: string, signal?: AbortSignal): Promise<{ exitCode: number; out: string }> {
@@ -612,6 +637,12 @@ export default async function plugin(bb: BbPluginApi) {
       const { storageRootPath } = await bb.sdk.threads.storageLocation({ threadId: e.threadId });
       const file = await insideRoot(storageRootPath, e.logPath);
       return { text: (await readFile(file, "utf8")).slice(-200_000) };
+    },
+    output_view: async ({ id, index }) => {
+      const t = (await store.read()).tickets.find((x) => x.id === id);
+      const o = t?.outputs[index];
+      if (t === undefined || o === undefined) throw new Error("No such output.");
+      return o.kind === "commit" ? showCommit(t.repo, o.link) : readOutputFile(t.repo, join(SELF, docsProject(t.repo), "docs"), o.link);
     },
     set_model: async (a, ctx) => (human(ctx), await setModel(a), { ok: true }),
     foreman_open: async () => ({ threadId: await ensureForeman() }),

@@ -225,3 +225,31 @@ test("dispatch passes the resolved model and effort to threads.spawn", async () 
   assert.equal(spawned[0].model, "claude-sonnet-5-5");
   assert.equal(spawned[0].reasoningLevel, "high");
 });
+
+test("output viewer: files stay inside the repo or docs folder; commits need a hex sha", async () => {
+  const { readOutputFile, showCommit } = await import("./server.ts");
+  const { execFileSync } = await import("node:child_process");
+  const { mkdir, symlink } = await import("node:fs/promises");
+  const base = await realpath(await mkdtemp(join(tmpdir(), "factory-view-")));
+  const repo = join(base, "repo"), docs = join(base, "docs");
+  await mkdir(repo); await mkdir(docs);
+  await writeFile(join(base, "secret.txt"), "secret");
+  await writeFile(join(docs, "F-1-a.md"), "# Title\n");
+  await writeFile(join(repo, "notes.txt"), "plain");
+  await symlink(join(base, "secret.txt"), join(repo, "link.txt"));
+  for (const bad of ["../secret.txt", "link.txt", join(base, "secret.txt"), "/etc/hosts"]) {
+    await assert.rejects(readOutputFile(repo, docs, bad), /Refused/, bad);
+  }
+  await writeFile(join(repo, "big.txt"), "x".repeat(1024 * 1024 + 1));
+  await assert.rejects(readOutputFile(repo, docs, "big.txt"), /1 MB/);
+  assert.deepEqual(await readOutputFile(repo, docs, join(docs, "F-1-a.md")), { title: "F-1-a.md", format: "markdown", text: "# Title\n" });
+  assert.equal((await readOutputFile(repo, docs, "notes.txt")).format, "text");
+
+  for (const bad of ["abc", "--output=/tmp/x", "zzzzzzz", "HEAD", "a".repeat(41)]) await assert.rejects(showCommit(repo, bad), /Refused/, bad);
+  const git = (...a: string[]) => execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", ...a], { cwd: repo, encoding: "utf8" }).trim();
+  git("init", "-q"); git("add", "notes.txt"); git("commit", "-qm", "add notes");
+  const v = await showCommit(repo, git("rev-parse", "HEAD"));
+  assert.match(v.text, /add notes/);
+  assert.match(v.text, /notes\.txt \| 1 \+/);
+  assert.match(v.text, /\+plain/);
+});
