@@ -74,6 +74,7 @@ bb factory submit F-5 --note "<handoff for the verifier>" \
 ## Build station
 
 1. Read the ticket: `bb factory show <id>`. Follow the handoff note.
+   If the ticket shows a "Design:" link, read that section of the design doc first.
 2. Write the code and the tests in the repo path of the ticket.
 3. Commit only this ticket's files (`git add <files>`, `git commit`). Do not
    push. A code ticket needs a `commit` (or `pr`) output to leave Verify.
@@ -104,6 +105,7 @@ You did not build this. Do not trust the handoff note. Check it.
    Do not read `git diff`: the tree can hold other work. If there is no
    commit for a code ticket, reject.
 2. Check each acceptance item in the ticket body against the commit.
+   If the ticket shows a "Design:" link, check the build against the Key decisions in that section.
 3. Make sure the tree is clean (`git status --porcelain` is empty), then run
    the repo check in your shell from the repo root, with the exact text.
    Record it: `bb factory evidence <id> --cmd "<exact check command>"`.

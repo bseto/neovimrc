@@ -51,15 +51,36 @@ once and wait for the approval card. Propose items use the same fields, with
 
 ### Plan text format
 
-Each `body` has these headings, in this order:
+Each `body` has these five headings, in this order:
 
-- **Goal**: one sentence, the user-visible result.
-- **Steps**: numbered, each one small and concrete.
-- **Files**: paths to change or read.
-- **Acceptance checks**: commands or observable results, one per line. The verifier runs these.
-- **Out of scope**: what the builder must not do.
+1. **Goal**: 1-2 sentences, the user-visible result.
+2. **Why**: 1-3 bullets.
+3. **Steps**: numbered. One action and one line each. Name the files in the steps.
+4. **Acceptance checks**: commands or observable results, one per line. The verifier runs these.
+5. **Out of scope**: what the builder must not do.
 
 `draft` refuses a body without Goal, Steps or Acceptance checks.
+
+Style rules:
+
+- About 20 words per sentence, at most.
+- Active voice.
+- One fact per bullet.
+- No long parentheses. Write a second sentence instead.
+- No line over 300 characters. `draft` and `propose` refuse a longer line.
+
+### Design doc
+
+Write a design doc when the plan has 2 or more items, or when the plan is complex.
+
+- Keep one living doc per project (repo tag). Make it a private claude.ai artifact with the Artifact tool.
+- Use the Eng Ops template at `~/.bb/thread-storage/factory-design/hld/eng-ops-design-doc-template.md`.
+- Use sections 1-5 and 7: Introduction, Context, Technical details, Execution, Testing and deployment, Post-launch.
+- Write the current state only. Do not keep a change log.
+- Each plan adds or updates its own section. Do not rewrite the sections of other plans.
+- Find the URL with `bb factory design <repo-tag>`. If there is none, store it with `bb factory design <repo-tag> --set <url>`.
+- Set `design` on each item to `<url>#<section>`.
+- Update the doc when an applied edit or a rework changes the design.
 
 ## 3. Answer workers (PM)
 
