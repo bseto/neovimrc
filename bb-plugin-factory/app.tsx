@@ -1,5 +1,5 @@
 // Factory v2 page: a Board of tickets by state, and a Floor of pixel villagers at their stations.
-import { useCallback, useEffect, useRef, useState } from "react";
+import { Fragment, useCallback, useEffect, useRef, useState } from "react";
 import type { CSSProperties, FormEvent, PointerEvent as ReactPointerEvent, ReactNode } from "react";
 import { definePluginApp, Markdown, ThreadChat, useBbNavigate, useRealtime, useRpc } from "@get-bb/plugin-sdk/app";
 import type { FactoryState, Output, rpcContract, Ticket } from "./server";
@@ -304,7 +304,7 @@ function NeedsBlock({ t, n, now, act }: { t: Ticket; n: NonNullable<Ticket["need
   );
 }
 
-function TicketCard({ t, s, now, act, openTicket }: { t: Ticket; s: FactoryState; now: number; act: Actions; openTicket: (id: string) => void }) {
+function TicketCard({ t, s, now, act, openTicket, fold }: { t: Ticket; s: FactoryState; now: number; act: Actions; openTicket: (id: string) => void; fold?: { open: boolean; toggle: () => void } }) {
   const stage = stageOf(t);
   const navigate = useBbNavigate();
   const [open, setOpen] = useState(t.state === "Needs human");
@@ -361,6 +361,7 @@ function TicketCard({ t, s, now, act, openTicket }: { t: Ticket; s: FactoryState
           </span>
         ) : null}
         {hint ? <span className="text-muted-foreground" role="status">{hint}</span> : null}
+        {fold && t.drafts?.length ? <button type="button" aria-expanded={fold.open} className="border px-1.5 py-0.5 hover:bg-state-hover" style={{ color: "var(--fx-plan)", borderColor: "var(--fx-plan)" }} onClick={fold.toggle}>{t.drafts.length} draft{t.drafts.length === 1 ? "" : "s"} {fold.open ? "▴" : "▾"}</button> : null}
         <button type="button" aria-expanded={open} aria-label={open ? "Hide card details" : "Show card details"} className="ml-auto px-1 text-muted-foreground hover:text-foreground" onClick={() => setOpen(!open)}>{open ? "▴" : "▾"}</button>
       </div>
       {t.claim ? <div className="fx-bar" title={`${t.claim.station} station`}><i style={{ width: `${({ plan: 33, build: 66, verify: 100 } as const)[t.claim.station]}%` }} /></div> : null}
@@ -600,9 +601,44 @@ function ColumnPanel({ s, stage, rpc, report, refetch }: { s: FactoryState; stag
   );
 }
 
+/** A Plan ticket's drafts as child cards in chain order, each with Mark ready (board RPC mark_ready with a key). */
+function DraftCards({ plan, openDraft, rpc, report, refetch }: { plan: Ticket; openDraft: (planId: string, key: string) => void; rpc: Rpc; report: (e: unknown) => void; refetch: () => void }) {
+  const drafts = plan.drafts ?? [];
+  const keys = new Set(drafts.map((d) => d.key));
+  const [busy, setBusy] = useState<string | null>(null);
+  const order = draftGraph(drafts).nodes;
+  return (
+    <div role="list" aria-label={`${plan.id} drafts`} className="ml-3 flex min-w-0 shrink-0 flex-col gap-2 border-l border-dashed pl-2" style={{ borderColor: "var(--fx-plan)" }}>
+      {order.map((n, i) => {
+        const d = drafts.find((x) => x.key === n.key)!;
+        const deps = d.dependsOn ?? [];
+        const dep = deps.find((k) => keys.has(k));
+        const mark = () => { setBusy(d.key); rpc.call("mark_ready", { id: plan.id, key: d.key }).then(refetch, report).finally(() => setBusy(null)); };
+        return (
+          <div key={d.key} role="listitem" tabIndex={0} aria-label={`Draft ${i + 1} of ${order.length}: ${d.title}`} onClick={() => openDraft(plan.id, d.key)} onKeyDown={(e) => { if (e.target === e.currentTarget && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); openDraft(plan.id, d.key); } }}
+            className="cos-card relative flex min-w-0 cursor-pointer flex-col gap-1 border border-dashed bg-card p-2 text-xs hover:border-ring" style={{ borderColor: "var(--fx-plan)" }}>
+            <span className="flex min-w-0 flex-wrap items-center gap-1.5">
+              <span className="fx-tag shrink-0" style={{ color: "var(--fx-plan)", borderColor: "var(--fx-plan)" }}>Draft</span>
+              <span className="fx-mono shrink-0 text-[11px] text-muted-foreground">{i + 1}/{order.length}</span>
+              <span className="fx-tag shrink-0">{d.kind}</span>
+            </span>
+            <span className="fx-title break-words" style={{ color: "var(--cos-ac)" }}>{d.title}</span>
+            {deps.length ? <span className="fx-mono break-words text-[10px] text-muted-foreground">after: {deps.join(", ")}</span> : null}
+            <button type="button" disabled={!!dep || busy === d.key} title={dep ? `Mark ${dep} ready first` : `Make ${d.key} a Ready ticket`} className="w-fit border px-1.5 py-0.5 text-[10px] font-semibold hover:bg-state-hover disabled:cursor-not-allowed disabled:opacity-50" style={{ color: "var(--fx-plan)", borderColor: "var(--fx-plan)" }} onClick={(e) => { e.stopPropagation(); mark(); }}>
+              {busy === d.key ? "Marking…" : "Mark ready"}
+            </button>
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
 // Each column scrolls on its own; narrow screens scroll the row sideways.
-function BoardView({ s, now, act, showArchived, openTicket, rpc, report, refetch }: { s: FactoryState; now: number; act: Actions; showArchived: boolean; openTicket: (id: string) => void; rpc: ReturnType<typeof useRpc<typeof rpcContract>>; report: (e: unknown) => void; refetch: () => void }) {
+function BoardView({ s, now, act, showArchived, openTicket, openDraft, rpc, report, refetch }: { s: FactoryState; now: number; act: Actions; showArchived: boolean; openTicket: (id: string) => void; openDraft: (planId: string, key: string) => void; rpc: ReturnType<typeof useRpc<typeof rpcContract>>; report: (e: unknown) => void; refetch: () => void }) {
   const [panel, setPanel] = useState<string | null>(null);
+  const [folded, setFolded] = useState<Set<string>>(new Set()); // Plan ids with drafts hidden; unfolded by default
+  const fold = (id: string) => ({ open: !folded.has(id), toggle: () => setFolded((f) => { const n = new Set(f); if (!n.delete(id)) n.add(id); return n; }) });
   return (
     <div className="cos-board flex h-full min-h-0 snap-x snap-mandatory items-stretch gap-2 overflow-x-auto overflow-y-hidden p-2">
       <style>{BOARD_CSS}</style>
@@ -629,7 +665,12 @@ function BoardView({ s, now, act, showArchived, openTicket, rpc, report, refetch
             </div>
             {st && panel === col ? <ColumnPanel s={s} stage={st} rpc={rpc} report={report} refetch={refetch} /> : null}
             <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto overflow-x-hidden px-1.5 py-2 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
-              {items.map((t) => <TicketCard key={t.id} t={t} s={s} now={now} act={act} openTicket={openTicket} />)}
+              {items.map((t) => col === "Plan" && t.drafts?.length ? (
+                <Fragment key={t.id}>
+                  <TicketCard t={t} s={s} now={now} act={act} openTicket={openTicket} fold={fold(t.id)} />
+                  {fold(t.id).open ? <DraftCards plan={t} openDraft={openDraft} rpc={rpc} report={report} refetch={refetch} /> : null}
+                </Fragment>
+              ) : <TicketCard key={t.id} t={t} s={s} now={now} act={act} openTicket={openTicket} />)}
             </div>
           </section>
         );
@@ -1400,7 +1441,7 @@ function FactoryPage() {
             </p>
           ) : (
             <>
-              {tab !== "floor" ? <div className={cn("min-h-0", tab === "both" ? "flex-[3]" : "flex-1")}><BoardView s={data} now={now} act={act} showArchived={showArchived} openTicket={setTicketId} rpc={rpc} report={report} refetch={refetch} /></div> : null}
+              {tab !== "floor" ? <div className={cn("min-h-0", tab === "both" ? "flex-[3]" : "flex-1")}><BoardView s={data} now={now} act={act} showArchived={showArchived} openTicket={setTicketId} openDraft={(id) => setTicketId(id) /* shortcut: opens the plan ticket window; item draft-window adds the draft view */} rpc={rpc} report={report} refetch={refetch} /></div> : null}
               {tab !== "board" ? <div className={cn("min-h-0 overflow-y-auto", tab === "both" ? "mt-3 flex-[2]" : "flex-1")}><FloorView s={data} now={now} rpc={rpc} report={report} refetch={refetch} /></div> : null}
             </>
           )}
