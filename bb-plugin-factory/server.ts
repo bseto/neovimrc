@@ -8,7 +8,7 @@ import { basename, dirname, isAbsolute, join } from "node:path";
 import { defineRpcContract, type BbPluginApi, type ExperimentalPluginRpcHandlerContext } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import {
-  ACTIONS, activeCount, addBatch, DEFAULT_CHECK, isCode, MASKED, addOutput, addPlanTickets, docsProject, applyStall, archiveDue, NUDGE_GRACE_MS, type Probe, stallAction, stallDue, claim, decide, held, heartbeat, insideRoot, isFinal, makeSummary, markOutput, MOVE_TO, moveTicket, prioritize, DEFAULT_POOL, NEEDS_LIMIT, nextDispatches, plannersDue, planOf, plannerBrief, PLAN_NOTE_LINES, isPlanner, settlePlans, OUTPUT_KINDS, proposePlan, raiseNeeds, workerNeeds, REASONS, reject, setArchived,
+  ACTIONS, activeCount, addBatch, DEFAULT_CHECK, isCode, MASKED, addOutput, addPlanTickets, docsProject, applyStall, archiveDue, NUDGE_GRACE_MS, type Probe, stallAction, stallDue, claim, decide, held, heartbeat, insideRoot, isFinal, makeSummary, markOutput, MOVE_TO, moveTicket, prioritize, DEFAULT_POOL, NEEDS_LIMIT, nextDispatches, plannersDue, planOf, plannerBrief, PLAN_NOTE_LINES, isPlanner, settlePlans, OUTPUT_KINDS, proposePlan, setDrafts, editDraft, markReady, raiseNeeds, workerNeeds, REASONS, reject, setArchived,
   KINDS, serialStore, settle, STATES, startState, stationFor, submit, waitsOn,
   type Action, type BatchItem, type Board, type Evidence, type Kind, type Option, type Output, type Reason, type State, type Ticket,
 } from "./lib/factory.ts";
@@ -61,6 +61,13 @@ export const rpcContract = defineRpcContract({
     input: z.object({ id: z.string(), title: z.string().optional(), body: z.string().optional(), repo: z.string().optional(), jira: z.string().optional(), dependsOn: z.array(z.string()).optional() }),
     output: z.object({ state: z.string() }),
   },
+  /** Human only: change one draft item on a Plan ticket. */
+  edit_draft: {
+    input: z.object({ id: z.string(), key: z.string(), title: z.string().optional(), kind: z.enum(KINDS).optional(), repo: z.string().optional(), project: z.string().optional(), dependsOn: z.array(z.string()).optional(), body: z.string().optional() }),
+    output: z.object({ ok: z.boolean() }),
+  },
+  /** Human only: all drafts of a Plan ticket become Ready tickets at once, or none do. */
+  mark_ready: { input: z.object({ id: z.string() }), output: z.object({ ids: z.array(z.string()) }) },
 });
 type Edit = { title?: string; body?: string; repo?: string; jira?: string; dependsOn?: string[] };
 
@@ -146,6 +153,12 @@ async function checkRepo(path: string): Promise<string> {
   return repo;
 }
 
+const findTicket = (b: Board, id: string): Ticket => {
+  const t = b.tickets.find((x) => x.id === id.toUpperCase());
+  if (t === undefined) throw new Error(`No ticket ${id}. Run "bb factory list".`);
+  return t;
+};
+
 const ago = (ms: number) => (ms < 90_000 ? `${Math.round(ms / 1000)}s` : `${Math.round(ms / 60_000)}m`);
 
 function line(t: Ticket, now: number, all: Ticket[] = []): string {
@@ -207,6 +220,7 @@ const usage = `Usage:
                     --headline "<Done|To do|Waiting on X|Failed>: <one sentence>" [--bullet <fact>]...(max 4)
   bb factory output <id> <${OUTPUT_KINDS.join("|")}> [<link>] [--reason <text>]  worker: record what the ticket made
   bb factory plan <JIRA-KEY> --repo <path> [--body <text>]  add a Plan ticket; its planner thread (no pool slot) splits the Jira issue into items
+  bb factory draft <plan-id> --item <json>...  planner only: store drafts {key,title,kind,repo,project?,dependsOn?:[key|F-id],body} on its Plan ticket; body needs Goal, Steps, Acceptance checks
   bb factory propose <id> --item <json>...  planner: propose items {title,kind,repo,acceptance,key?,dependsOn?:[key|F-id]}; set key/dependsOn when order matters; raises the one approval card
   bb factory move <id> --to <Plan|Ready|Dropped>  move a ticket no worker holds; --to Dropped also stops a held one
   bb factory priority <id> --first|--before <F-id>  change which Ready ticket starts first
@@ -795,6 +809,16 @@ export default async function plugin(bb: BbPluginApi) {
     move: async ({ id, to }, ctx) => ({ state: await moveBy(id, to, await actor(ctx, "move")) }),
     priority: async ({ id, before }, ctx) => (await priorityBy(id, before, await actor(ctx, "set priority")), { ok: true }),
     edit: async ({ id, ...f }, ctx) => ({ state: (await editTicket(id, f, await actor(ctx, "edit"))).state }),
+    edit_draft: async ({ id, key, ...f }, ctx) => {
+      const by = await actor(ctx, "edit a draft");
+      const repo = f.repo === undefined ? undefined : await checkRepo(f.repo);
+      await store.write((b) => editDraft(b, findTicket(b, id), key, { ...f, repo }, Date.now(), by));
+      return { ok: true };
+    },
+    mark_ready: async ({ id }, ctx) => {
+      const by = await actor(ctx, "mark drafts ready");
+      return { ids: await store.write((b) => markReady(b, findTicket(b, id), Date.now(), by)) };
+    },
   });
 
   // Heartbeat: any event on a claim holder's thread renews its lease (written at most every 30s).
@@ -878,6 +902,7 @@ export default async function plugin(bb: BbPluginApi) {
       { name: "needs", summary: "Raise a Needs human card", usage: `bb factory needs <id> --kind <${REASONS.join("|")}> --ask <text> --option "<label>:<state>"... --next <text> --headline "<Done|To do|Waiting on X|Failed>: <one sentence>" [--bullet <fact>]...(max 4)` },
       { name: "output", summary: "Record what the ticket made", usage: `bb factory output <id> <${OUTPUT_KINDS.join("|")}> [<link>] [--reason <text>]` },
       { name: "plan", summary: "Add a Plan ticket for a Jira key", usage: "bb factory plan <JIRA-KEY> --repo <path> [--body <text>]" },
+      { name: "draft", summary: "Planner only: store draft items on its Plan ticket (the board marks them ready)", usage: "bb factory draft <plan-id> --item <json>..." },
       { name: "propose", summary: "Planner: propose the breakdown", usage: "bb factory propose <id> --item <json>..." },
       { name: "decide", summary: "Foreman and Chief of Staff only: answer a Needs human card", usage: "bb factory decide <id> <option number>" },
       { name: "mark", summary: "Foreman and Chief of Staff only: mark an output final", usage: "bb factory mark <id> <output number>" },
@@ -980,6 +1005,19 @@ export default async function plugin(bb: BbPluginApi) {
             const items = flags(args, ["item"]).all("item");
             const t = await store.write((b) => { const t = b.tickets.find((x) => x.id === id.toUpperCase()); if (t === undefined) throw new Error(`No ticket ${id}. Run "bb factory list".`); proposePlan(t, ctx.threadId, items, now, b); t.summary = makeSummary("To do: approve the breakdown", [`${items.length} items proposed`], now); return structuredClone(t); });
             return ok(t, `${t.id} is now in Needs human with the breakdown. Stop and wait for the answer.`);
+          }
+          case "draft": {
+            const raw = flags(args, ["item"]).all("item");
+            if (!id || raw.length === 0) break;
+            // Resolve each repo before the write, as batch does; bad JSON is left for setDrafts to name.
+            const items = await Promise.all(raw.map(async (r) => {
+              let o: Record<string, unknown>;
+              try { o = JSON.parse(r); } catch { return r; }
+              if (typeof o.repo === "string" && o.repo) o.repo = await checkRepo(o.repo);
+              return JSON.stringify(o);
+            }));
+            const drafts = await store.write((b) => setDrafts(b, findTicket(b, id), ctx.threadId, items, now));
+            return ok(drafts, `${id.toUpperCase()} has ${drafts.length} draft${drafts.length === 1 ? "" : "s"}: ${drafts.map((d) => d.key).join(", ")}. The human marks them ready on the board.`);
           }
           case "edit": {
             if (!id) break;

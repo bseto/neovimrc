@@ -4,7 +4,7 @@ import { mkdtemp, mkdir, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { artifactIndex, stampAt, toDo } from "./stamp.ts";
-import { activeCount, addBatch, addOutput, addPlanTickets, ticketKey, TICKET_MAX_BYTES, MASKED, applyStall, archiveDue, proposePlan, startState, claim, decide, DROP, insideRoot, makeSummary, markOutput, moveTicket, nextDispatches, plannersDue, planOf, plannerBrief, settlePlans, prioritize, raiseNeeds, workerNeeds, reject, serialStore, setArchived, settle, stallAction, stallDue, heartbeat, NUDGE_GRACE_MS, submit, waitsOn, type Board, type Ticket } from "./factory.ts";
+import { activeCount, addBatch, addOutput, addPlanTickets, ticketKey, TICKET_MAX_BYTES, MASKED, applyStall, archiveDue, proposePlan, setDrafts, editDraft, markReady, missingHeadings, startState, claim, decide, DROP, insideRoot, makeSummary, markOutput, moveTicket, nextDispatches, plannersDue, planOf, plannerBrief, settlePlans, prioritize, raiseNeeds, workerNeeds, reject, serialStore, setArchived, settle, stallAction, stallDue, heartbeat, NUDGE_GRACE_MS, submit, waitsOn, type Board, type Ticket } from "./factory.ts";
 
 const ticket = (): Ticket => ({
   id: "F-1", title: "t", body: "", jira: null, repo: "/r", projectId: "p", state: "Ready", claim: null,
@@ -617,4 +617,42 @@ test("toDo: the body's To do line, else its first sentence", () => {
   assert.equal(toDo("Compare f20.png with the mockup. Fix three things."), "Compare f20.png with the mockup.");
   assert.equal(toDo("no period at all"), "no period at all");
   assert.equal(toDo(""), "");
+});
+
+test("draft: planner only; bad headings and cycles refused; edit re-checks; mark ready is all or nothing", () => {
+  const plan: Ticket = { ...ticket(), id: "F-1", state: "Plan", claim: null, jira: "DB-9", plannerThreadId: "pl", items: ["F-2"] };
+  const b: Board = { nextId: 10, tickets: [plan, { ...ticket(), id: "F-2", state: "Done" }] };
+  const body = "## Goal\nShip A.\n## Steps\n1. Do A.\n## Acceptance checks\nnpm test passes.";
+  const d = (o: object) => JSON.stringify({ kind: "code", repo: "/r", body, ...o });
+  assert.deepEqual(missingHeadings("**Goal**: x\nSteps:\n1. y"), ["Acceptance checks"]);
+  assert.throws(() => setDrafts(b, plan, "x", [d({ key: "a", title: "A" })], 1), /only its planner/);
+  assert.throws(() => setDrafts(b, plan, "pl", [d({ key: "a", title: "A", body: "## Goal\nx" })], 1), /headings Steps, Acceptance checks/);
+  assert.throws(() => setDrafts(b, plan, "pl", [d({ key: "a", title: "A", dependsOn: ["b"] }), d({ key: "b", title: "B", dependsOn: ["a"] })], 1), /cycle/);
+  assert.throws(() => setDrafts(b, plan, "pl", [d({ key: "a", title: "A", dependsOn: ["zz"] })], 1), /no ticket ZZ/);
+  assert.equal(plan.drafts, undefined);
+  setDrafts(b, plan, "pl", [d({ key: "a", title: "A", project: "p1" }), d({ key: "b", title: "B", dependsOn: ["a", "F-2"] })], 1);
+  assert.equal(plan.drafts!.length, 2);
+  // A human edit that makes a cycle changes nothing.
+  assert.throws(() => editDraft(b, plan, "a", { dependsOn: ["b"] }, 2, "board"), /cycle/);
+  assert.throws(() => editDraft(b, plan, "a", { body: "no headings" }, 2, "board"), /heading/);
+  assert.equal(plan.drafts![0].dependsOn, undefined);
+  editDraft(b, plan, "a", { title: "A2" }, 2, "board");
+  assert.equal(plan.drafts![0].title, "A2");
+  // Atomic: a cycle in the stored drafts (bad stored data) adds nothing.
+  const good = plan.drafts!;
+  plan.drafts = [{ ...good[0], dependsOn: ["b"] }, good[1]];
+  assert.throws(() => markReady(b, plan, 3, "board"), /cycle/);
+  assert.equal(b.tickets.length, 2);
+  assert.equal(b.nextId, 10);
+  assert.deepEqual(plan.items, ["F-2"]);
+  plan.drafts = good;
+  assert.deepEqual(markReady(b, plan, 3, "board"), ["F-10", "F-11"]);
+  assert.deepEqual(plan.items, ["F-2", "F-10", "F-11"]);
+  assert.deepEqual(plan.drafts, []);
+  const [a, bb] = b.tickets.slice(2);
+  assert.equal(a.state, "Ready");
+  assert.equal(a.projectTag, "p1");
+  assert.equal(a.body, body);
+  assert.deepEqual(bb.dependsOn, ["F-10", "F-2"]);
+  assert.throws(() => markReady(b, plan, 4, "board"), /at least one draft/);
 });

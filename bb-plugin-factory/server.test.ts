@@ -515,3 +515,27 @@ test("move and priority: workers refused; move refuses a held ticket except to D
   await assert.rejects(harness.behavior.callRpc("priority", { id: "F-1", before: null }), /Ready tickets only/);
   assert.match((await run(["priority", "F-1", "--before", "F-9"], { threadId: "fore" })).stderr ?? "", /No ticket F-9/);
 });
+
+test("draft: CLI is planner only and resolves repos; edit_draft and mark_ready are board RPCs, refused for plugins", async () => {
+  const { harness, run, board, kv } = await host();
+  const b = await readBoard(kv);
+  Object.assign(b.tickets[0], { state: "Plan", kind: "plan", claim: null, needs: null, parked: true, plannerThreadId: "pl" });
+  await kv.set("board", b);
+  const dir = await mkdtemp(join(tmpdir(), "factory-draft-"));
+  const body = "## Goal\nA.\n## Steps\n1. A.\n## Acceptance checks\nTests pass.";
+  const item = JSON.stringify({ key: "a", title: "A", kind: "doc", repo: dir, body });
+  for (const ctx of [{}, { threadId: "w" }, { threadId: "fore" }]) assert.match((await run(["draft", "F-1", "--item", item], ctx)).stderr ?? "", /only its planner/);
+  assert.match((await run(["draft", "F-1", "--item", JSON.stringify({ key: "a", title: "A", kind: "doc", repo: dir, body: "Goal: x" })], { threadId: "pl" })).stderr ?? "", /Steps, Acceptance checks/);
+  const r = await run(["draft", "F-1", "--item", item], { threadId: "pl" });
+  assert.equal(r.exitCode, 0, r.stderr);
+  assert.equal((await board()).drafts![0].repo, await realpath(dir));
+  const plugin = { experimental_caller: { kind: "plugin", pluginId: "x" } } as const;
+  await assert.rejects(harness.behavior.callRpc("edit_draft", { id: "F-1", key: "a", title: "B" }, plugin), /Refused: only the Factory board/);
+  await assert.rejects(harness.behavior.callRpc("mark_ready", { id: "F-1" }, plugin), /Refused: only the Factory board/);
+  assert.deepEqual(await harness.behavior.callRpc("edit_draft", { id: "F-1", key: "a", title: "B" }), { ok: true });
+  assert.deepEqual(await harness.behavior.callRpc("mark_ready", { id: "F-1" }), { ids: ["F-2"] });
+  const after = await readBoard(kv);
+  assert.deepEqual(after.tickets[0].items, ["F-2"]);
+  assert.equal(after.tickets[1].title, "B");
+  assert.equal(after.tickets[1].kind, "doc");
+});

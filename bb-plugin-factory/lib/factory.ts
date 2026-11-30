@@ -71,6 +71,8 @@ export type Ticket = {
   items?: string[];
   /** Plan ticket: the planner's handoff note (max PLAN_NOTE_LINES lines), injected after each context clear. */
   plannerNote?: { text: string; at: number } | null;
+  /** Plan ticket: the planner's draft items. Not tickets yet; mark_ready (human only) adds them all at once. */
+  drafts?: Draft[];
   handoff: string;
   summary: Summary | null;
   evidence: Evidence[];
@@ -81,6 +83,8 @@ export type Ticket = {
 /** `key` names the item for other items' dependsOn; dependsOn holds keys of this plan or existing F-ids. */
 export type PlanItem = { title: string; kind: Kind; repo: string; acceptance: string; key?: string; dependsOn?: string[] };
 export const ITEM_KINDS = KINDS;
+/** A draft item on a Plan ticket. `body` is the plan text (PLAN_HEADINGS); `project` becomes the ticket's projectTag. */
+export type Draft = { key: string; title: string; kind: Kind; repo: string; project?: string; dependsOn?: string[]; body: string };
 export type Board = { nextId: number; tickets: Ticket[] };
 export const OUTPUT_KINDS = ["pr", "report", "doc", "commit", "jira", "none"] as const;
 export type OutputKind = (typeof OUTPUT_KINDS)[number];
@@ -273,6 +277,69 @@ export function proposePlan(t: Ticket, threadId: string | undefined, raw: string
   }, now);
   return items;
 }
+
+/** Plan text headings a draft body must have (as "## Goal", "**Goal**" or "Goal:"). Files and Out of scope are optional. */
+export const PLAN_HEADINGS = ["Goal", "Steps", "Acceptance checks"] as const;
+export const missingHeadings = (body: string) =>
+  PLAN_HEADINGS.filter((h) => !new RegExp(`^\\s*(#+\\s*)?(\\*\\*)?${h}\\b`, "im").test(body));
+
+/** Refuses a bad draft set: missing fields or headings, duplicate keys, unknown deps or a cycle. Does not change the board. */
+export function checkDrafts(b: Board, plan: Ticket, drafts: Draft[]): void {
+  if (drafts.length === 0) throw new Error(`${plan.id}: give at least one draft.`);
+  for (const d of drafts) {
+    if (!d.key?.trim() || !d.title?.trim()) throw new Error("Each draft needs a key and a title.");
+    if (!ITEM_KINDS.includes(d.kind)) throw new Error(`Draft ${d.key}: kind must be one of ${ITEM_KINDS.join(", ")}.`);
+    if (!d.repo?.startsWith("/")) throw new Error(`Draft ${d.key}: repo must be an absolute path.`);
+    const miss = missingHeadings(d.body ?? "");
+    if (miss.length) throw new Error(`Draft ${d.key}: the plan text needs the heading${miss.length > 1 ? "s" : ""} ${miss.join(", ")}.`);
+  }
+  addBatch({ nextId: b.nextId, tickets: [...b.tickets] }, draftBatch(plan, drafts), plan.projectId, 0); // dry run on a copy: duplicate key, unknown dep or cycle throws
+}
+
+/** Planner only: replaces the drafts on its Plan ticket. */
+export function setDrafts(b: Board, plan: Ticket, threadId: string | undefined, raw: string[], now: number): Draft[] {
+  if (!isPlanner(plan, threadId)) throw new Error(`${plan.id}: only its planner can draft items.`);
+  if (plan.state !== "Plan") throw new Error(`${plan.id} is ${plan.state}, not Plan.`);
+  const drafts = raw.map((r, i): Draft => {
+    let o: Record<string, unknown>;
+    try { o = JSON.parse(r); } catch { throw new Error(`Item ${i + 1} is not valid JSON.`); }
+    const f = (k: string) => (typeof o[k] === "string" ? (o[k] as string).trim() : "");
+    const deps = Array.isArray(o.dependsOn) ? o.dependsOn.filter((d): d is string => typeof d === "string" && d.trim() !== "").map((d) => d.trim()) : [];
+    return { key: f("key"), title: f("title"), kind: f("kind") as Kind, repo: f("repo"), ...(f("project") ? { project: f("project") } : {}), ...(deps.length ? { dependsOn: deps } : {}), body: typeof o.body === "string" ? o.body : "" };
+  });
+  checkDrafts(b, plan, drafts);
+  plan.drafts = drafts;
+  note(plan, now, `planner drafted ${drafts.length} item${drafts.length === 1 ? "" : "s"}`);
+  return drafts;
+}
+
+/** Human only: changes one draft. The whole set is checked again; a bad edit changes nothing. */
+export function editDraft(b: Board, plan: Ticket, key: string, patch: Partial<Omit<Draft, "key">>, now: number, by: string): Draft {
+  const i = (plan.drafts ?? []).findIndex((d) => d.key === key);
+  if (i < 0) throw new Error(`${plan.id} has no draft "${key}".`);
+  const next = [...plan.drafts!];
+  next[i] = { ...next[i], ...Object.fromEntries(Object.entries(patch).filter(([, v]) => v !== undefined)) };
+  checkDrafts(b, plan, next);
+  plan.drafts = next;
+  note(plan, now, `draft ${key} edited by ${by}`);
+  return next[i];
+}
+
+/** Human only: all drafts become Ready tickets in one addBatch, or nothing changes. The new ids join the plan's items. */
+export function markReady(b: Board, plan: Ticket, now: number, by: string): string[] {
+  if (plan.state !== "Plan") throw new Error(`${plan.id} is ${plan.state}, not Plan.`);
+  const drafts = plan.drafts ?? [];
+  checkDrafts(b, plan, drafts);
+  const ids = addBatch(b, draftBatch(plan, drafts), plan.projectId, now);
+  const made = drafts.map((d) => ids[d.key]);
+  plan.items = [...(plan.items ?? []), ...made];
+  plan.drafts = [];
+  note(plan, now, `drafts marked ready by ${by}: ${made.join(", ")}`);
+  return made;
+}
+
+const draftBatch = (t: Ticket, drafts: Draft[]): BatchItem[] =>
+  drafts.map((d) => ({ key: d.key, title: d.title, repo: d.repo, kind: d.kind, jira: t.jira, dependsOn: d.dependsOn, body: d.body, ...(d.project ? { projectTag: d.project } : {}) }));
 
 /** A human picks an option. Back to the paused state keeps the claim; anything else frees it. */
 export function decide(t: Ticket, index: number, now: number): Option {
