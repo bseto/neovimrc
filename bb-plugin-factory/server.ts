@@ -11,7 +11,7 @@ import {
   ACTIONS, chatTargets, activeCount, addBatch, DEFAULT_CHECK, isCode, MASKED, addOutput, addPlanTickets, docsProject, applyStall, archiveDue, NUDGE_GRACE_MS, type Probe, stallAction, stallDue, claim, decide, held, heartbeat, insideRoot, isFinal, makeSummary, markOutput, MOVE_TO, moveTicket, prioritize, startNow, DEFAULT_POOL, NEEDS_LIMIT, nextDispatches, plannersDue, planOf, plannerBrief, PLAN_NOTE_LINES, isPlanner, settlePlans, OUTPUT_KINDS, proposePlan, askPlanner, answerWorker, setDrafts, editDraft, markReady, raiseNeeds, workerNeeds, REASONS, reject, setArchived,
   KINDS, serialStore, settle, STATES, startState, stationFor, submit, waitsOn,
   type Action, type BatchItem, type Board, type Evidence, type Kind, type Option, type Output, type Reason, type State, type Ticket,
-  recordChange, type ChangeBy, humanChat,
+  recordChange, type ChangeBy, humanChat, proposeEdit, applyProposal, dismissProposal,
 } from "./lib/factory.ts";
 import { assertReadOnlyGh, readPr, watchPr, type PrRead } from "./lib/shipping.ts";
 import { blockedBy, checkDeps, graphText, parseDeps } from "./lib/deps.ts";
@@ -75,6 +75,8 @@ export const rpcContract = defineRpcContract({
   },
   /** Human only: all drafts of a Plan ticket become Ready tickets at once, or none do. */
   mark_ready: { input: z.object({ id: z.string() }), output: z.object({ ids: z.array(z.string()) }) },
+  /** Human only: apply (all parts or none) or dismiss a planner's edit proposal on Plan ticket `id`. */
+  proposal: { input: z.object({ id: z.string(), proposalId: z.string(), apply: z.boolean() }), output: z.object({ ok: z.literal(true) }) },
 });
 type Edit = { title?: string; body?: string; repo?: string; jira?: string; dependsOn?: string[]; acceptance?: string[] };
 
@@ -863,6 +865,16 @@ export default async function plugin(bb: BbPluginApi) {
       await store.write((b) => editDraft(b, findTicket(b, id), key, { ...f, repo }, Date.now(), by));
       return { ok: true };
     },
+    proposal: async ({ id, proposalId, apply }, ctx) => {
+      const by = await actor(ctx, "apply or dismiss a planner proposal");
+      const { pr, planner } = await store.write((b) => {
+        const pr = (apply ? applyProposal : dismissProposal)(b, id, proposalId, Date.now(), by);
+        const p = findTicket(b, id).plannerThreadId;
+        return { pr, planner: p && !p.startsWith("pending-") ? p : null };
+      });
+      if (planner) await say(planner, `[factory] The human ${apply ? "applied" : "dismissed"} your edit ${pr.id} (${pr.parts.map((x) => x.id).join(", ")}).${apply ? " The tickets changed; history shows it as by planner, approved by human." : " No ticket changed."}`);
+      return { ok: true as const };
+    },
     mark_ready: async ({ id }, ctx) => {
       const by = await actor(ctx, "mark drafts ready");
       return { ids: await store.write((b) => markReady(b, findTicket(b, id), Date.now(), by)) };
@@ -954,6 +966,7 @@ export default async function plugin(bb: BbPluginApi) {
       { name: "plan", summary: "Add a Plan ticket for a Jira key", usage: "bb factory plan <JIRA-KEY> --repo <path> [--body <text>]" },
       { name: "draft", summary: "Planner only: store draft items on its Plan ticket (the board marks them ready)", usage: "bb factory draft <plan-id> --item <json>..." },
       { name: "propose", summary: "Planner: propose the breakdown", usage: "bb factory propose <id> --item <json>..." },
+      { name: "propose-edit", summary: "Planner only: propose edits to tickets of its plan; the human applies all parts or none", usage: `bb factory propose-edit <plan-id> --part '{"id":"F-n","title"?,"body"?,"acceptance"?:[..],"dependsOn"?:[..]}'... --note <why>` },
       { name: "decide", summary: "Foreman and Chief of Staff only: answer a Needs human card", usage: "bb factory decide <id> <option number>" },
       { name: "mark", summary: "Foreman and Chief of Staff only: mark an output final", usage: "bb factory mark <id> <output number>" },
       { name: "archive", summary: "Foreman and Chief of Staff only: hide a Done or Dropped ticket", usage: "bb factory archive <id>" },
@@ -1055,6 +1068,16 @@ export default async function plugin(bb: BbPluginApi) {
             const items = flags(args, ["item"]).all("item");
             const t = await store.write((b) => { const t = b.tickets.find((x) => x.id === id.toUpperCase()); if (t === undefined) throw new Error(`No ticket ${id}. Run "bb factory list".`); proposePlan(t, ctx.threadId, items, now, b); t.summary = makeSummary("To do: approve the breakdown", [`${items.length} items proposed`], now); return structuredClone(t); });
             return ok(t, `${t.id} is now in Needs human with the breakdown. Stop and wait for the answer.`);
+          }
+          case "propose-edit": {
+            if (!id) break;
+            const f = flags(args, ["part", "note"]);
+            const pr = await store.write((b) => {
+              const r = proposeEdit(b, ctx.threadId, f.all("part"), f.one("note"), now);
+              if (r.plan.id !== id.toUpperCase()) throw new Error(`Refused: you plan ${r.plan.id}, not ${id.toUpperCase()}.`);
+              return r.proposal;
+            });
+            return ok(pr, `Proposed ${pr.id} on ${id.toUpperCase()} (${pr.parts.map((x) => x.id).join(", ")}). The human applies or dismisses it in the ticket window; the answer arrives as a message.`);
           }
           case "draft": {
             const raw = flags(args, ["item"]).all("item");

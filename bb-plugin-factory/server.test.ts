@@ -651,3 +651,30 @@ test("edit notify: the board's direct edit sends the diff to the planner when ch
   const t = (await readBoard(bb.storage.kv)).tickets.find((x) => x.id === "F-2")!;
   assert.deepEqual(t.history?.map((h) => [h.by, h.field]), [["human", "title"], ["human", "acceptance"], ["human", "title"]]);
 });
+
+test("propose-edit: worker refused; planner proposes; only the board applies, all parts at once", async () => {
+  const sent: string[] = [];
+  const { bb, harness } = createFakePluginHost({
+    pluginId: "factory",
+    sdk: { threads: { send: async ({ threadId }: { threadId: string }) => void sent.push(threadId), get: async () => ({ archivedAt: null, status: "idle" }), archive: async () => ({}) } },
+  });
+  const base = { body: "", jira: null, repo: "/r", projectId: "p", builderThreadId: null, rework: false, attempts: 0, handoff: "", summary: null, evidence: [], needs: null, outputs: [], log: [] };
+  const plan: Ticket = { ...base, id: "F-1", title: "P", state: "Plan", claim: null, plannerThreadId: "pl", items: ["F-2", "F-3"] };
+  const a: Ticket = { ...base, id: "F-2", title: "A", state: "Ready", claim: null, planId: "F-1", parked: true };
+  const c: Ticket = { ...base, id: "F-3", title: "C", state: "Build", planId: "F-1", claim: { station: "build", threadId: "w", since: 0, heartbeatAt: 0, nudgedAt: null } };
+  await bb.storage.kv.set("board", { nextId: 4, tickets: [plan, a, c] } satisfies Board);
+  await plugin(bb);
+  const run = harness.behavior.runCli;
+  const args = ["propose-edit", "F-1", "--part", JSON.stringify({ id: "F-2", title: "A2" }), "--note", "rename"];
+  assert.match((await run(args, { threadId: "w" })).stderr ?? "", /only a planner/);
+  assert.match((await run(args, {})).stderr ?? "", /only a planner/);
+  const r = await run(args, { threadId: "pl" });
+  assert.equal(r.exitCode, 0, r.stderr);
+  await assert.rejects(harness.behavior.callRpc("proposal", { id: "F-1", proposalId: "E-1", apply: true }, { experimental_caller: { kind: "plugin", pluginId: "x" } }), /Refused: only the Factory board/);
+  assert.deepEqual(await harness.behavior.callRpc("proposal", { id: "F-1", proposalId: "E-1", apply: true }), { ok: true });
+  const tickets = (await readBoard(bb.storage.kv)).tickets;
+  assert.equal(tickets[1].title, "A2");
+  assert.deepEqual(tickets[1].history?.map((h) => [h.by, h.approvedBy]), [["planner", "human"]]);
+  assert.deepEqual(tickets[0].proposals, []);
+  assert.ok(sent.includes("pl"), "the planner hears the outcome");
+});

@@ -80,7 +80,23 @@ A worker question arrives as `[factory] Worker question on F-n: ...`.
 - When unsure, escalate.
 - The plugin refuses `answer` on a ticket in Needs human. Do not try another way.
 
-## 4. Handoff note
+## 4. Propose edits to existing tickets
+
+When the human asks in a ticket window to change a ticket (split, tighten
+criteria, reorder), propose the edit. Do not run `edit`; only the human applies.
+
+```
+bb factory propose-edit <plan-id> --note "<why, one line>" \
+  --part '{"id":"F-14","acceptance":["..",".."]}' \
+  --part '{"id":"F-22","dependsOn":["F-14"]}'
+```
+
+- A part sets only the fields it names: `title`, `body`, `acceptance` (list), `dependsOn` (F-ids).
+- Include every sibling the change affects (order, overlap, dependencies).
+- Only tickets of your own plan. The plugin refuses a cycle.
+- The human clicks Apply (all parts at once) or Dismiss. You get a message either way.
+
+## 5. Handoff note
 
 Keep a note on the Plan ticket (max 15 lines): decisions, open questions, item status.
 

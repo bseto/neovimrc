@@ -75,6 +75,8 @@ export type Ticket = {
   items?: string[];
   /** Plan ticket: the planner's handoff note (max PLAN_NOTE_LINES lines), injected after each context clear. */
   plannerNote?: { text: string; at: number } | null;
+  /** Plan ticket: the planner's edit proposals for its tickets. Apply (human only) changes all parts at once. */
+  proposals?: Proposal[];
   /** Plan ticket: the planner's draft items. Not tickets yet; mark_ready (human only) adds them all at once. */
   drafts?: Draft[];
   handoff: string;
@@ -90,11 +92,14 @@ export type Ticket = {
 };
 export type ChangeBy = "human" | "planner" | "worker" | "foreman";
 export type ChangeField = "title" | "description" | "acceptance" | "dependsOn" | "models";
-export type Change = { at: number; by: ChangeBy; field: ChangeField; before: string; after: string };
+export type Change = { at: number; by: ChangeBy; field: ChangeField; before: string; after: string; approvedBy?: "human" };
 /** Adds a history entry; no entry when nothing changed. */
-export function recordChange(t: Ticket, by: ChangeBy, field: ChangeField, before: string, after: string, now: number): void {
-  if (before !== after) (t.history ??= []).push({ at: now, by, field, before, after });
+export function recordChange(t: Ticket, by: ChangeBy, field: ChangeField, before: string, after: string, now: number, approvedBy?: "human"): void {
+  if (before !== after) (t.history ??= []).push({ at: now, by, field, before, after, ...(approvedBy ? { approvedBy } : {}) });
 }
+/** One ticket's part of a planner proposal: only the fields it sets change. */
+export type ProposalPart = { id: string; title?: string; body?: string; acceptance?: string[]; dependsOn?: string[] };
+export type Proposal = { id: string; at: number; note: string; parts: ProposalPart[] };
 /** `key` names the item for other items' dependsOn; dependsOn holds keys of this plan or existing F-ids. */
 export type PlanItem = { title: string; kind: Kind; repo: string; acceptance: string; key?: string; dependsOn?: string[] };
 export const ITEM_KINDS = KINDS;
@@ -776,4 +781,77 @@ export function humanChat(b: Board, id: string, to: "worker" | "planner", text: 
   if (!threadId) throw new Error(`${t.id}: no ${to} holds this ticket now, so there is no one to chat with.`);
   t.log.push({ at: now, text: `human to ${to === "worker" ? `${c.worker!.station} worker` : "planner"}: ${msg}` });
   return threadId;
+}
+
+// Planner edit proposals. The planner proposes; only the human applies (all parts or none) or dismisses.
+const PART_FIELDS = ["title", "body", "acceptance", "dependsOn"] as const;
+const PART_CHANGE = { title: "title", body: "description", acceptance: "acceptance", dependsOn: "dependsOn" } as const;
+const asLines = (v: unknown) => (Array.isArray(v) ? v.join("\n") : String(v ?? ""));
+/** Tickets of plan `p`: its items, tickets made from it, and the plan itself. */
+const inPlan = (p: Ticket, t: Ticket) => t.id === p.id || t.planId === p.id || (p.items?.includes(t.id) ?? false);
+
+/** The planner proposes edits to tickets of its own plan (siblings included). Returns the plan and the new proposal. */
+export function proposeEdit(b: Board, threadId: string | undefined, rawParts: string[], why: string, now: number): { plan: Ticket; proposal: Proposal } {
+  const plan = b.tickets.find((p) => p.state === "Plan" && isPlanner(p, threadId));
+  if (!plan) throw new Error("Refused: only a planner can propose edits, for the tickets of its own Plan ticket.");
+  if (rawParts.length === 0) throw new Error("Refused: propose-edit needs at least one --part.");
+  const parts = rawParts.map((r): ProposalPart => {
+    let o: Record<string, unknown>;
+    try { o = JSON.parse(r); } catch { throw new Error(`Refused: --part is not JSON: ${r}`); }
+    const t = b.tickets.find((x) => x.id === String(o.id ?? "").toUpperCase());
+    if (!t || !inPlan(plan, t)) throw new Error(`Refused: ${String(o.id)} is not a ticket of ${plan.id}.`);
+    const part: ProposalPart = { id: t.id };
+    if (typeof o.title === "string") part.title = o.title.trim();
+    if (typeof o.body === "string") part.body = o.body;
+    if (Array.isArray(o.acceptance)) part.acceptance = o.acceptance.map((a) => String(a).trim()).filter(Boolean);
+    if (o.dependsOn !== undefined) part.dependsOn = parseDeps(o.dependsOn as string[]);
+    if (part.title === "") throw new Error(`Refused: ${t.id}: the title cannot be empty.`);
+    if (PART_FIELDS.every((k) => part[k] === undefined || asLines(part[k]) === asLines(t[k]))) throw new Error(`Refused: the part for ${t.id} changes nothing.`);
+    return part;
+  });
+  if (new Set(parts.map((x) => x.id)).size !== parts.length) throw new Error("Refused: one --part per ticket.");
+  const deps = new Map(parts.filter((x) => x.dependsOn).map((x) => [x.id, x.dependsOn!]));
+  if (deps.size) checkDeps(b.tickets, deps);
+  const proposal: Proposal = { id: `E-${(plan.proposals?.length ? Math.max(...plan.proposals.map((x) => Number(x.id.slice(2)))) : 0) + 1}`, at: now, note: why.trim(), parts };
+  (plan.proposals ??= []).push(proposal);
+  note(plan, now, `planner proposed edit ${proposal.id}: ${parts.map((x) => x.id).join(", ")}`);
+  return { plan, proposal };
+}
+
+function findProposal(b: Board, planId: string, proposalId: string): { plan: Ticket; i: number } {
+  const plan = b.tickets.find((x) => x.id === planId.toUpperCase());
+  const i = plan?.proposals?.findIndex((x) => x.id === proposalId) ?? -1;
+  if (!plan || i < 0) throw new Error(`No proposal ${proposalId} on ${planId}.`);
+  return { plan, i };
+}
+
+/** Human only: applies every part, or none. Refuses a held ticket, a ticket that left the plan, or a dependency cycle. */
+export function applyProposal(b: Board, planId: string, proposalId: string, now: number, by: string): Proposal {
+  const { plan, i } = findProposal(b, planId, proposalId);
+  const pr = plan.proposals![i];
+  const targets = pr.parts.map((part) => {
+    const t = b.tickets.find((x) => x.id === part.id);
+    if (!t || !inPlan(plan, t)) throw new Error(`Refused: ${part.id} is no longer a ticket of ${plan.id}.`);
+    if (t.claim) throw new Error(`Refused: ${t.id} is held by the ${t.claim.station} worker. Apply when no worker holds it.`);
+    return { t, part };
+  });
+  const deps = new Map(pr.parts.filter((x) => x.dependsOn).map((x) => [x.id, x.dependsOn!]));
+  if (deps.size) checkDeps(b.tickets, deps); // throws before any change: the apply is atomic
+  for (const { t, part } of targets) {
+    const changed = PART_FIELDS.filter((k) => part[k] !== undefined && asLines(part[k]) !== asLines(t[k]));
+    for (const k of changed) recordChange(t, "planner", PART_CHANGE[k], asLines(t[k]), asLines(part[k]), now, "human");
+    Object.assign(t, Object.fromEntries(changed.map((k) => [k, part[k]])));
+    t.log.push({ at: now, text: `edited: ${changed.join(", ") || "nothing (already so)"} by planner (${pr.id}, approved by ${by})` });
+  }
+  plan.proposals!.splice(i, 1);
+  note(plan, now, `edit ${pr.id} applied by ${by}`);
+  return pr;
+}
+
+/** Human only: drops the proposal; no ticket changes. */
+export function dismissProposal(b: Board, planId: string, proposalId: string, now: number, by: string): Proposal {
+  const { plan, i } = findProposal(b, planId, proposalId);
+  const [pr] = plan.proposals!.splice(i, 1);
+  note(plan, now, `edit ${pr.id} dismissed by ${by}`);
+  return pr;
 }

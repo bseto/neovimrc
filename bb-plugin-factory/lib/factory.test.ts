@@ -4,7 +4,7 @@ import { mkdtemp, mkdir, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { artifactIndex, criteriaVersion, stampAt, toDo } from "./stamp.ts";
-import { activeCount, addBatch, chatTargets, humanChat, addOutput, addPlanTickets, ticketKey, TICKET_MAX_BYTES, MASKED, applyStall, archiveDue, proposePlan, askPlanner, answerWorker, setDrafts, editDraft, markReady, missingHeadings, startNow, acceptanceOf, startState, claim, decide, DROP, insideRoot, makeSummary, markOutput, moveTicket, nextDispatches, plannersDue, planOf, plannerBrief, settlePlans, prioritize, raiseNeeds, workerNeeds, reject, serialStore, setArchived, settle, stallAction, stallDue, heartbeat, NUDGE_GRACE_MS, submit, waitsOn, recordChange, type Board, type Ticket } from "./factory.ts";
+import { activeCount, addBatch, chatTargets, humanChat, addOutput, addPlanTickets, ticketKey, TICKET_MAX_BYTES, MASKED, applyStall, archiveDue, proposePlan, askPlanner, answerWorker, setDrafts, editDraft, markReady, missingHeadings, startNow, acceptanceOf, startState, claim, decide, DROP, insideRoot, makeSummary, markOutput, moveTicket, nextDispatches, plannersDue, planOf, plannerBrief, settlePlans, prioritize, raiseNeeds, workerNeeds, reject, serialStore, setArchived, settle, stallAction, stallDue, heartbeat, NUDGE_GRACE_MS, submit, waitsOn, recordChange, proposeEdit, applyProposal, dismissProposal, type Board, type Ticket } from "./factory.ts";
 
 const ticket = (): Ticket => ({
   id: "F-1", title: "t", body: "", jira: null, repo: "/r", projectId: "p", state: "Ready", claim: null,
@@ -746,4 +746,44 @@ test("ticket chat targets the claim holder and the planner; no chat when nothing
   assert.throws(() => humanChat(b, "F-2", "worker", "hi", 7), /no worker holds/);
   assert.throws(() => humanChat(b, "F-2", "planner", " ", 7), /Write a message/);
   assert.equal(t.log.length, logs, "a refused message is not logged");
+});
+
+test("planner edit proposals: siblings apply together, dismiss changes nothing, only the planner proposes", () => {
+  const plan: Ticket = { ...ticket(), id: "F-1", state: "Plan", plannerThreadId: "pl", items: ["F-2", "F-3"] };
+  const a: Ticket = { ...ticket(), id: "F-2", title: "A", acceptance: ["one"], planId: "F-1" };
+  const c: Ticket = { ...ticket(), id: "F-3", title: "C", planId: "F-1", claim: { station: "build", threadId: "w", since: 0, heartbeatAt: 0, nudgedAt: null } };
+  const other: Ticket = { ...ticket(), id: "F-4", title: "X" };
+  const b: Board = { nextId: 5, tickets: [plan, a, c, other] };
+  const parts = [JSON.stringify({ id: "F-2", acceptance: ["one", "two"], dependsOn: ["F-3"] }), JSON.stringify({ id: "f-3", title: "C2" })];
+  // only the planner, only its own plan's tickets
+  assert.throws(() => proposeEdit(b, "w", parts, "x", 1), /only a planner/);
+  assert.throws(() => proposeEdit(b, undefined, parts, "x", 1), /only a planner/);
+  assert.throws(() => proposeEdit(b, "pl", [JSON.stringify({ id: "F-4", title: "Y" })], "x", 1), /not a ticket of F-1/);
+  assert.throws(() => proposeEdit(b, "pl", [JSON.stringify({ id: "F-2", dependsOn: ["F-2"] })], "x", 1), /itself/);
+  const { proposal } = proposeEdit(b, "pl", parts, "order and criteria", 1);
+  assert.equal(proposal.id, "E-1");
+  // atomic: F-3 is held, so F-2 must not change either
+  assert.throws(() => applyProposal(b, "F-1", "E-1", 2, "board"), /held/);
+  assert.deepEqual(a.acceptance, ["one"]);
+  assert.equal(a.dependsOn, undefined);
+  // a cycle made after the proposal is refused at apply, with no change
+  c.dependsOn = ["F-2"];
+  c.claim = null;
+  assert.throws(() => applyProposal(b, "F-1", "E-1", 2, "board"), /cycle/);
+  assert.equal(a.history, undefined);
+  c.dependsOn = undefined;
+  applyProposal(b, "F-1", "E-1", 3, "board");
+  assert.deepEqual(a.acceptance, ["one", "two"]);
+  assert.deepEqual(a.dependsOn, ["F-3"]);
+  assert.equal(c.title, "C2");
+  assert.deepEqual((a.history as Ticket["history"])?.map((h) => [h.field, h.by, h.approvedBy]), [["acceptance", "planner", "human"], ["dependsOn", "planner", "human"]]);
+  assert.deepEqual(plan.proposals, []);
+  // dismiss leaves the tickets unchanged
+  proposeEdit(b, "pl", [JSON.stringify({ id: "F-2", title: "New" })], "", 4);
+  const before = structuredClone(b.tickets);
+  dismissProposal(b, "F-1", "E-1", 5, "board");
+  assert.deepEqual(b.tickets.filter((x) => x.id !== "F-1"), before.filter((x) => x.id !== "F-1"));
+  assert.equal(a.title, "A");
+  assert.deepEqual(plan.proposals, []);
+  assert.throws(() => applyProposal(b, "F-1", "E-1", 6, "board"), /No proposal/);
 });

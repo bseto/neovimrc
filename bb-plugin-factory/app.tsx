@@ -3,7 +3,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import type { CSSProperties, FormEvent, PointerEvent as ReactPointerEvent, ReactNode } from "react";
 import { definePluginApp, Markdown, ThreadChat, useBbNavigate, useRealtime, useRpc } from "@get-bb/plugin-sdk/app";
 import type { FactoryState, Output, rpcContract, Ticket } from "./server";
-import type { ChangeBy, ChangeField } from "./lib/factory";
+import type { ChangeBy, ChangeField, Proposal } from "./lib/factory";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Icon } from "@/components/ui/icon";
@@ -816,7 +816,7 @@ function History({ t, sec }: { t: Ticket; sec: string }) {
         {rows.map((h, i) => (
           <li key={i} className="flex flex-wrap items-baseline gap-x-3 gap-y-0.5 border-b border-border px-2 py-2 text-[12px] md:flex-nowrap">
             <span className="fx-mono w-28 shrink-0 text-[11px] text-muted-foreground">{when(h.at)}</span>
-            <span className="w-14 shrink-0 font-semibold" style={{ color: `var(--fx-${BY_VAR[h.by]})` }}>{h.by}</span>
+            <span className={cn("shrink-0 font-semibold", h.approvedBy ? "w-40" : "w-14")} style={{ color: `var(--fx-${BY_VAR[h.by]})` }}>{h.by}{h.approvedBy ? <span className="font-normal text-muted-foreground"> (approved by {h.approvedBy})</span> : null}</span>
             <span className="w-24 shrink-0 text-muted-foreground">{FIELD_LABEL[h.field]}{h.v ? ` v${h.v}` : ""}</span>
             <span className="flex w-full min-w-0 items-baseline gap-1.5 md:w-auto md:flex-1" title={`${h.before}\n→\n${h.after}`}>
               <span className="min-w-0 max-w-[45%] shrink-0 truncate text-muted-foreground line-through">{flat(h.before)}</span>
@@ -848,8 +848,48 @@ function StickyTimeline({ threadId }: { threadId: string }) {
     return () => { ro.disconnect(); el.removeEventListener("scroll", onScroll); };
   }, []);
   return (
-    <div ref={box} className="min-h-0 flex-1 overflow-y-auto">
+    <div ref={box} className="min-h-[240px] flex-1 overflow-y-auto md:min-h-0">
       <div><ThreadChat threadId={threadId} variant="timeline" layout="document" /></div>
+    </div>
+  );
+}
+
+const PROMPTS = ["Split this into smaller tickets", "Why this approach?", "Tighten the acceptance criteria"];
+const PART_LABEL = { title: "title", body: "description", acceptance: "criteria", dependsOn: "depends on" } as const;
+const lines = (v: unknown) => (Array.isArray(v) ? v : String(v ?? "").split("\n")).filter((x) => x !== "");
+
+/** A planner's edit proposal: a diff per ticket (siblings too). Apply changes all parts or none; the server refuses a cycle or a held ticket. */
+function ProposalCard({ p, plan, s, current, rpc, report, refetch }: { p: Proposal; plan: Ticket; s: FactoryState; current: string; rpc: Rpc; report: (e: unknown) => void; refetch: () => void }) {
+  const [busy, setBusy] = useState(false);
+  const act = (apply: boolean) => { setBusy(true); rpc.call("proposal", { id: plan.id, proposalId: p.id, apply }).then(refetch, report).finally(() => setBusy(false)); };
+  return (
+    <div className="flex flex-col gap-2 border border-dashed p-3 text-[12px]" style={{ borderColor: "var(--fx-plan)" }} aria-label={`Proposed edit ${p.id}`}>
+      <span className="fx-label text-[10px]" style={{ color: "var(--fx-plan)" }}>Proposed edit · {p.id}{p.parts.length > 1 ? ` · ${p.parts.length} tickets` : ""}</span>
+      {p.note ? <p>{p.note}</p> : null}
+      {p.parts.map((part) => {
+        const t = s.tickets.find((x) => x.id === part.id);
+        return (
+          <div key={part.id} className="flex flex-col gap-1 border-t border-border pt-2">
+            <span className="flex min-w-0 gap-2"><span className="fx-mono text-muted-foreground">{part.id}</span><span className="min-w-0 flex-1 truncate">{t?.title}</span><span className="shrink-0 text-muted-foreground">{part.id === current ? "This ticket" : "Sibling"}</span></span>
+            {(Object.keys(PART_LABEL) as (keyof typeof PART_LABEL)[]).filter((k) => part[k] !== undefined).map((k) => {
+              const before = lines(t?.[k]);
+              const after = lines(part[k]);
+              return (
+                <div key={k} className="fx-mono flex flex-col text-[11px] leading-relaxed">
+                  <span className="text-muted-foreground">{PART_LABEL[k]}</span>
+                  {before.filter((x) => !after.includes(x)).map((x, i) => <span key={`-${i}`} className="break-words" style={{ color: "var(--cos-c-bad)" }}>- {x}</span>)}
+                  {after.filter((x) => !before.includes(x)).map((x, i) => <span key={`+${i}`} className="break-words" style={{ color: "var(--fx-done)" }}>+ {x}</span>)}
+                  {after.length === 0 ? <span className="text-muted-foreground">(now empty)</span> : before.every((x) => after.includes(x)) && after.every((x) => before.includes(x)) ? <span className="text-muted-foreground">(order only)</span> : null}
+                </div>
+              );
+            })}
+          </div>
+        );
+      })}
+      <div className="flex items-center gap-3 pt-1">
+        <Button size="sm" variant="outline" className="rounded-none" style={{ borderColor: "var(--fx-plan)", color: "var(--fx-plan)" }} disabled={busy} onClick={() => act(true)}>Apply</Button>
+        <button type="button" className="text-[11px] font-semibold text-muted-foreground hover:text-foreground disabled:opacity-50" disabled={busy} onClick={() => act(false)}>Dismiss</button>
+      </div>
     </div>
   );
 }
@@ -858,12 +898,19 @@ function AgentPanel({ t, s, plan, act, rpc, report, refetch }: { t: Ticket; s: F
   const worker = liveThread(t.claim?.threadId) ? t.claim : null;
   // The server is the authority (chatTargets); this mirrors it so the tab only shows when the send can work.
   const planner = liveThread(t.plannerThreadId) ?? (plan?.state === "Plan" ? liveThread(plan.plannerThreadId) : null);
-  const [tab, setTab] = useState<"worker" | "planner">(worker || !planner ? "worker" : "planner");
+  // An archived planner still shows its chat, read-only.
+  const plannerAny = planner ?? liveThread(t.plannerThreadId ?? plan?.plannerThreadId);
+  const [tab, setTab] = useState<"worker" | "planner">(worker || !plannerAny ? "worker" : "planner");
+  const input = useRef<HTMLInputElement>(null);
   const [text, setText] = useState("");
   const [sending, setSending] = useState(false);
-  const to = tab === "planner" && planner ? "planner" : worker ? "worker" : null;
-  const threadId = to === "worker" ? worker!.threadId : to === "planner" ? planner : null;
-  const shipping = to === null && t.state === "Shipping";
+  const view = worker && plannerAny ? tab : worker ? "worker" : plannerAny ? "planner" : null;
+  const to = view === "planner" ? (planner ? "planner" : null) : view;
+  const showPlanner = view === "planner" ? plannerAny : null;
+  const threadId = to === "worker" ? worker!.threadId : showPlanner;
+  const owner = t.state === "Plan" ? t : plan;
+  const proposals = showPlanner && owner ? (owner.proposals ?? []).filter((p) => owner === t || p.parts.some((x) => x.id === t.id)) : [];
+  const shipping = to === null && !showPlanner && t.state === "Shipping";
   const now = Date.now();
   const station = worker?.station;
   const send = (e: FormEvent) => {
@@ -875,8 +922,11 @@ function AgentPanel({ t, s, plan, act, rpc, report, refetch }: { t: Ticket; s: F
   const status = threadId ? s.threads[threadId]?.status ?? "starting" : null;
   const head = to === "worker" && station
     ? { name: `${STAGE_LABEL[station]} worker`, color: `var(--fx-${station})`, sub: `${chip(resolve(s.models, t, station))} · ${status} · holds the ticket for ${ago(now - worker!.since)}` }
-    : to === "planner"
-      ? { name: "Planner", color: "var(--fx-plan)", sub: `${status} · plans ${t.state === "Plan" ? t.id : plan?.id ?? ""}` }
+    : showPlanner
+      ? {
+          name: "Planner", color: "var(--fx-plan)",
+          sub: status === "archived" || !planner ? "Archived" : `Alive · ${t.state === "Plan" ? "plans this ticket" : `wrote this ticket ${ago(now - (t.log[0]?.at ?? now))} ago`} · holds the ${owner?.id ?? t.id} context`,
+        }
       : shipping
         ? { name: "Shipping agent", color: "var(--fx-ship)", sub: `${chip(s.models.column.ship)} · read-only · ${s.shipper.polledAt ? `last read ${ago(now - s.shipper.polledAt)} ago` : "no read yet"}` }
         : { name: "No agent", color: "var(--muted-foreground)", sub: "Nothing holds this ticket now." };
@@ -888,7 +938,7 @@ function AgentPanel({ t, s, plan, act, rpc, report, refetch }: { t: Ticket; s: F
           <span className="truncate text-base font-bold" style={{ fontFamily: "var(--fx-head)", color: head.color }}>{head.name}</span>
           <span className="truncate text-[11px] text-muted-foreground">{head.sub}</span>
         </div>
-        {worker && planner ? (
+        {worker && plannerAny ? (
           <span role="tablist" aria-label="Chat with" className="inline-flex shrink-0 border border-input text-[11px]">
             {(["worker", "planner"] as const).map((k) => (
               <button key={k} type="button" role="tab" aria-selected={tab === k} className={cn("px-2 py-1 capitalize", tab === k ? "bg-secondary font-semibold" : "text-muted-foreground hover:text-foreground")} onClick={() => setTab(k)}>{k}</button>
@@ -907,9 +957,19 @@ function AgentPanel({ t, s, plan, act, rpc, report, refetch }: { t: Ticket; s: F
           ) : <span className="max-w-[280px]">No chat: no worker holds this ticket now. The chat opens when a worker claims it.</span>}
         </div>
       )}
+      {proposals.length && owner ? (
+        <div className="flex shrink-0 flex-col gap-3 border-t border-border p-3 md:max-h-[50%] md:overflow-y-auto">
+          {proposals.map((p) => <ProposalCard key={p.id} p={p} plan={owner} s={s} current={t.id} rpc={rpc} report={report} refetch={refetch} />)}
+        </div>
+      ) : null}
+      {to === "planner" ? (
+        <div className="flex shrink-0 flex-wrap gap-2 border-t border-border px-3 pt-3">
+          {PROMPTS.map((q) => <button key={q} type="button" className="border border-input px-2 py-1 text-[11px] hover:bg-state-hover" onClick={() => { setText(q); input.current?.focus(); }}>{q}</button>)}
+        </div>
+      ) : null}
       {to ? (
-        <form onSubmit={send} className="flex shrink-0 gap-2 border-t border-border p-3">
-          <Input aria-label={`Message the ${to === "worker" ? head.name.toLowerCase() : "planner"}`} className="h-10 flex-1 rounded-none" placeholder={to === "planner" ? "Ask the planner to change this ticket…" : `Tell the ${head.name.toLowerCase()} something…`} value={text} onChange={(e) => setText(e.target.value)} disabled={sending} />
+        <form onSubmit={send} className={cn("flex shrink-0 gap-2 p-3", to !== "planner" && "border-t border-border")}>
+          <Input ref={input} aria-label={`Message the ${to === "worker" ? head.name.toLowerCase() : "planner"}`} className="h-10 flex-1 rounded-none" placeholder={to === "planner" ? "Ask the planner to change this ticket…" : `Tell the ${head.name.toLowerCase()} something…`} value={text} onChange={(e) => setText(e.target.value)} disabled={sending} />
           <Button type="submit" aria-label="Send" className="size-10 shrink-0 rounded-none p-0" disabled={sending || !text.trim()}><Icon name="ArrowUp" className="size-4" /></Button>
         </form>
       ) : null}
