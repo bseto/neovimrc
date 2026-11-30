@@ -19,4 +19,4 @@ lease. A quiet worker gets a nudge, then a requeue, then a Needs human card.
 ## For agents
 
 The `factory-foreman` skill runs the line. The `factory-worker` skill works
-one station and records evidence with `bb factory run`.
+one station and records evidence with `bb factory evidence`.

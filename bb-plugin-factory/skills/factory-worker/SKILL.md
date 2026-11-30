@@ -1,6 +1,6 @@
 ---
 name: factory-worker
-description: Work one station (build or verify) on one factory ticket. Use when your first message says "You are the factory build worker" or "You are the factory verify worker", or when the factory sends you rework.
+description: Work one station (plan, build or verify) on one factory ticket. Use when your first message says "You are the factory plan worker", "You are the factory build worker" or "You are the factory verify worker", or when the factory sends you rework.
 ---
 
 # Factory worker
@@ -11,7 +11,7 @@ message is your whole context. Do not look for other threads.
 ## Rules
 
 - Only `bb factory` commands move the ticket. Text you write does not count.
-- Evidence counts only when `bb factory run` captured it from your thread.
+- Evidence counts only when `bb factory evidence` found the tool call in your own thread.
 - Your activity renews your lease. If you go quiet, the factory nudges you,
   then requeues the ticket and stops your thread.
 - Never edit plugin storage. Only the human answers cards and marks outputs
@@ -44,17 +44,31 @@ bb factory submit F-5 --note "<handoff for the verifier>" \
   --bullet "3 new tests pass." --bullet "Commit b42bc03 is local, not pushed."
 ```
 
+## Plan station
+
+1. Read the ticket. Read the Jira issue with any Jira tool you have.
+   If you have none, raise a `stuck` card (`bb factory needs`). Do not guess the issue.
+2. Split the issue into items. Each item has a title, a kind (`code`, `infra`, `doc`, `research`),
+   an absolute repo path and acceptance (how to check it is done).
+3. Propose all items once:
+   `bb factory propose <id> --item '{"title":"..","kind":"code","repo":"/abs/path","acceptance":".."}' --item '...'`
+   This raises one Needs human card with the breakdown. Stop and wait.
+4. Approve: the items become Ready tickets. Redo: you get a message; propose again.
+
 ## Build station
 
 1. Read the ticket: `bb factory show <id>`. Follow the handoff note.
 2. Write the code and the tests in the repo path of the ticket.
-3. Run the tests through the factory:
-   `bb factory run <id> -- <test command>` (for example `-- npm test`).
-   The command runs without a shell. Use `-- sh -c '<cmd>'` for pipes.
+3. Run the tests in your own shell (for example `npm test`). Then record that call:
+   `bb factory evidence <id> --cmd "<exact command text>"`.
+   The plugin refuses if your thread has no finished call with that exact text.
 4. Fix the failures and run again until the exit code is 0.
 5. Record each output (what the ticket made):
    `bb factory output <id> <kind> <link>`. Kinds: `pr` (the PR URL), `commit`
-   (the SHA), `report` or `doc` (path or URL), `jira` (the key of a drafted
+   (the SHA), `report` or `doc` (a file at
+   `bb-plugin-factory/<project>/docs/<id>-<human-readable-name>.md`, for example
+   `bb-plugin-factory/neovimrc/docs/F-11-agent-pool-and-types.md`; `<project>` is the
+   folder name of the ticket's repo (repo `~/neovimrc` gives `neovimrc`); write the file there first; the plugin refuses other paths), `jira` (the key of a drafted
    comment), or `none --reason "<why no change>"`. The plugin reads PR and
    commit status from gh and git. Do not push or merge unless the ticket says so.
 6. Submit with a handoff note for the verifier: what changed, which files,
@@ -68,7 +82,8 @@ You did not build this. Do not trust the handoff note. Check it.
 
 1. Read the ticket and the diff (`git diff`, `git log -p -1`).
 2. Check each acceptance item in the ticket body against the code.
-3. Run the checks yourself: `bb factory run <id> -- <test command>`.
+3. Run the checks yourself in your shell. Then record each one:
+   `bb factory evidence <id> --cmd "<exact command text>"`.
    Add your own check for an edge case when the tests miss one.
 4. Check that the outputs match the work (`bb factory show <id>`). If the
    builder recorded none, record them, or `none --reason` when no change is

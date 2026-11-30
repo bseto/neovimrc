@@ -1,13 +1,15 @@
 // Factory v2 page: a Board of tickets by state, and a Floor of pixel villagers at their stations.
 import { useCallback, useEffect, useState } from "react";
 import type { CSSProperties, ReactNode } from "react";
-import { definePluginApp, useBbNavigate, useRealtime, useRpc } from "@get-bb/plugin-sdk/app";
+import { definePluginApp, ThreadChat, useBbNavigate, useRealtime, useRpc } from "@get-bb/plugin-sdk/app";
 import type { FactoryState, Output, rpcContract, Ticket } from "./server";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { cn } from "@/lib/utils";
+import { artifactHref, stampAt } from "./lib/stamp";
+import { useIsCompactViewport } from "@/components/ui/hooks/use-compact-viewport";
 
-const COLUMNS = ["Ready", "Build", "Verify", "Needs human", "Shipping", "Done"] as const;
+const COLUMNS = ["Plan", "Ready", "Build", "Verify", "Needs human", "Shipping", "Done"] as const;
 
 function useFactory() {
   const rpc = useRpc<typeof rpcContract>();
@@ -64,7 +66,7 @@ const BOARD_CSS = `
 `;
 
 type Tone = "needs" | "running" | "idle" | "ok" | "bad" | "pr";
-const TONE: Record<(typeof COLUMNS)[number], Tone> = { Ready: "idle", Build: "running", Verify: "running", "Needs human": "needs", Shipping: "pr", Done: "ok" };
+const TONE: Record<(typeof COLUMNS)[number] | "Archived", Tone> = { Plan: "running", Ready: "idle", Build: "running", Verify: "running", "Needs human": "needs", Shipping: "pr", Done: "ok", Archived: "idle" };
 const accent = (tone: Tone) => ({ "--cos-ac": `var(--cos-c-${tone})` }) as CSSProperties;
 
 function Chip({ children, className }: { children: ReactNode; className?: string }) {
@@ -117,7 +119,7 @@ function OutputChip({ o }: { o: Output }) {
 
 /** The worker's headline; else one derived from state (old tickets, live claims, stall cards). No thread ids. */
 function headline(t: Ticket, s: FactoryState): string {
-  if (t.claim && (t.state === "Build" || t.state === "Verify")) return `Working: ${t.claim.station === "build" ? "building" : "verifying"} ${t.title}`;
+  if (t.claim && (t.state === "Plan" || t.state === "Build" || t.state === "Verify")) return `Working: ${{ plan: "planning", build: "building", verify: "verifying" }[t.claim.station]} ${t.title}`;
   if (t.summary) return t.summary.headline;
   if (t.needs) return `Waiting on user: ${t.needs.ask}`;
   if (t.state === "Dropped") return `Dropped: ${t.title}`;
@@ -133,7 +135,8 @@ function TicketCard({ t, s, now, act }: { t: Ticket; s: FactoryState; now: numbe
   const [open, setOpen] = useState(t.state === "Needs human");
   const [showEvidence, setShowEvidence] = useState(false);
   const [showHandoff, setShowHandoff] = useState(false);
-  const canDispatch = (t.state === "Ready" || t.state === "Verify") && t.claim === null;
+  const href = artifactHref(t);
+  const canDispatch = (t.state === "Plan" || t.state === "Ready" || t.state === "Verify") && t.claim === null;
   const live = t.state === "Needs human" || ((t.state === "Build" || t.state === "Verify") && t.claim !== null);
   return (
     <div
@@ -143,11 +146,18 @@ function TicketCard({ t, s, now, act }: { t: Ticket; s: FactoryState; now: numbe
       <button type="button" aria-expanded={open} onClick={() => setOpen(!open)} className="flex min-w-0 flex-col gap-1 text-left">
         <span className="flex w-full min-w-0 items-center gap-1.5">
           <span className="shrink-0 font-mono text-[11px] font-semibold text-muted-foreground">{t.id}</span>
+          <span className="shrink-0 rounded bg-secondary px-1.5 py-0.5 text-[10px] font-medium">{t.kind ?? "code"}</span>
           <span className="cos-glow min-w-0 flex-1 truncate text-sm font-semibold" style={{ color: "var(--cos-ac)" }}>{t.title}</span>
           {t.jira ? <Chip className="shrink-0 bg-secondary">{t.jira}</Chip> : null}
         </span>
+        <span className="font-mono text-[10px] text-muted-foreground" title={t.state === "Done" ? "Done time" : "Last change"}>
+          {t.state === "Done" ? "Done " : ""}{stampAt(t) === null ? "-" : new Date(stampAt(t)!).toLocaleString()}
+        </span>
         <span className="w-full truncate font-semibold leading-snug text-foreground">{headline(t, s)}</span>
       </button>
+      {href !== null && (t.state === "Done" || t.state === "Archived") ? (
+        <a href={href} target="_blank" rel="noreferrer" className="w-fit text-[11px] font-medium text-primary hover:underline" onClick={(e) => e.stopPropagation()}>Open artifact ↗</a>
+      ) : null}
       {t.outputs.length ? <div className="flex min-w-0 flex-wrap gap-1">{t.outputs.map((o, i) => <OutputChip key={i} o={o} />)}</div> : null}
       {open ? (
         <div className="flex min-w-0 flex-col gap-2 border-t border-border pt-2">
@@ -196,10 +206,16 @@ function TicketCard({ t, s, now, act }: { t: Ticket; s: FactoryState; now: numbe
                 <Icon name="UserRound" className="size-3" /> Open worker
               </Button>
             ) : null}
+            {t.state === "Done" || t.state === "Archived" ? (
+              <Button size="sm" variant="secondary" className="w-full" onClick={() => act.archive(t.id, t.state === "Done")}>
+                <Icon name="Archive" className="size-3.5" />
+                {t.state === "Done" ? "Archive" : "Move back to Done"}
+              </Button>
+            ) : null}
             {canDispatch ? (
               <Button size="sm" variant="secondary" className="w-full" onClick={() => act.dispatch(t.id)}>
                 <Icon name="Play" className="size-3.5" />
-                {t.state === "Ready" ? (t.rework ? "Send back to builder now" : "Start builder now") : "Start verifier now"}
+                {t.state === "Plan" ? "Start planner now" : t.state === "Ready" ? (t.rework ? "Send back to builder now" : "Start builder now") : "Start verifier now"}
               </Button>
             ) : null}
           </div>
@@ -210,11 +226,11 @@ function TicketCard({ t, s, now, act }: { t: Ticket; s: FactoryState; now: numbe
 }
 
 // Columns keep a readable width; a narrow screen scrolls sideways instead of squeezing six columns.
-function BoardView({ s, now, act }: { s: FactoryState; now: number; act: Actions }) {
+function BoardView({ s, now, act, showArchived }: { s: FactoryState; now: number; act: Actions; showArchived: boolean }) {
   return (
     <div className="cos-board -mx-4 flex snap-x snap-mandatory items-start gap-3 overflow-x-auto px-4 pb-2 md:mx-0 md:px-0">
       <style>{BOARD_CSS}</style>
-      {COLUMNS.map((col) => {
+      {(showArchived ? [...COLUMNS, "Archived" as const] : COLUMNS).map((col) => {
         const items = s.tickets.filter((t) => t.state === col || (col === "Done" && t.state === "Dropped")); // Dropped shows greyed under Done
         const count = col === "Needs human" ? `${items.length}/${s.limits.needs}` : String(items.length);
         return (
@@ -248,6 +264,7 @@ function Sprite({ state }: { state: Villager }) {
 }
 
 const ZONES = [
+  { state: "Plan", label: "Plan desk", icon: "ListTodo" },
   { state: "Ready", label: "Queue", icon: "ListTodo" },
   { state: "Build", label: "Build bench", icon: "Code" },
   { state: "Verify", label: "Verify desk", icon: "CircleCheck" },
@@ -321,14 +338,17 @@ function FloorView({ s, now }: { s: FactoryState; now: number }) {
   );
 }
 
-type Actions = { dispatch: (id: string) => void; decide: (id: string, i: number) => void; mark: (id: string, i: number) => void };
+type Actions = { archive: (id: string, archived: boolean) => void; dispatch: (id: string) => void; decide: (id: string, i: number) => void; mark: (id: string, i: number) => void };
 
 function FactoryPage() {
   const { rpc, data, error, report, refetch } = useFactory();
-  const navigate = useBbNavigate();
+  const compact = useIsCompactViewport();
   const [tab, setTab] = useState<"board" | "floor">("board");
+  const [chatId, setChatId] = useState<string | null>(null);
+  const [showArchived, setShowArchived] = useState(false);
   const now = Date.now();
   const act: Actions = {
+    archive: (id, archived) => void rpc.call("archive", { id, archived }).then(refetch, report),
     dispatch: (id) => void rpc.call("dispatch", { id }).then(refetch, report),
     decide: (id, index) => void rpc.call("decide", { id, index }).then(refetch, report),
     mark: (id, index) => void rpc.call("mark", { id, index }).then(refetch, report),
@@ -344,8 +364,13 @@ function FactoryPage() {
               </button>
             ))}
           </div>
-          <span className="text-xs text-muted-foreground">Lease {data ? Math.round(data.leaseMs / 60_000) : "–"} min · WIP {data?.limits.wip ?? "–"} · tickets move only through <code>bb factory</code> gates</span>
-          <Button size="sm" variant="outline" className="ml-auto" onClick={() => rpc.call("foreman_open").then((r) => navigate.toThread(r.threadId), report)}>
+          <span className="text-xs text-muted-foreground">Lease {data ? Math.round(data.leaseMs / 60_000) : "–"} min · Active workers {data?.limits.active ?? "–"}/{data?.limits.pool ?? "–"} · tickets move only through <code>bb factory</code> gates</span>
+          <Button size="sm" variant="ghost" onClick={() => { const n = Number(window.prompt("Pool size (max active workers)", String(data?.limits.pool ?? 2))); if (n >= 1) void rpc.call("set_pool", { size: Math.floor(n) }).then(refetch, report); }}>Set pool</Button>
+          <label className="flex items-center gap-1.5 text-xs text-muted-foreground">
+            <input type="checkbox" checked={showArchived} onChange={(e) => setShowArchived(e.target.checked)} />
+            Show archived{data ? ` (${data.tickets.filter((t) => t.state === "Archived").length})` : ""}
+          </label>
+          <Button size="sm" variant="outline" className="ml-auto" onClick={() => rpc.call("foreman_open").then((r) => setChatId(r.threadId), report)}>
             <Icon name="MessageSquare" className="size-3.5" />
             {data?.foremanThreadId ? "Open Foreman" : "Start Foreman"}
           </Button>
@@ -362,12 +387,24 @@ function FactoryPage() {
               No tickets. Ask the Foreman, or run <code>bb factory add "Title" --repo &lt;path&gt;</code>.
             </p>
           ) : tab === "board" ? (
-            <BoardView s={data} now={now} act={act} />
+            <BoardView s={data} now={now} act={act} showArchived={showArchived} />
           ) : (
             <FloorView s={data} now={now} />
           )}
         </div>
       </div>
+      {chatId === null ? null : (
+        // Non-modal: the board behind stays visible. Bottom sheet on a phone, floating box otherwise.
+        <div role="dialog" aria-label="Foreman chat" className={cn("fixed z-50 flex flex-col overflow-hidden border border-border bg-background shadow-xl", compact ? "inset-x-0 bottom-0 h-[75dvh] rounded-t-xl" : "bottom-4 right-4 h-[600px] max-h-[80vh] w-[440px] max-w-[calc(100vw-2rem)] rounded-xl")}>
+          <div className="flex items-center border-b border-border px-3 py-1.5">
+            <span className="text-sm font-medium">Foreman</span>
+            <Button size="sm" variant="ghost" className="ml-auto" aria-label="Close Foreman chat" onClick={() => setChatId(null)}>
+              <Icon name="X" className="size-4" />
+            </Button>
+          </div>
+          <ThreadChat threadId={chatId} variant="compact" className="min-h-0 flex-1" />
+        </div>
+      )}
     </div>
   );
 }

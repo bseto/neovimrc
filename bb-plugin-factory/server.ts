@@ -8,9 +8,9 @@ import { isAbsolute, join } from "node:path";
 import { defineRpcContract, type BbPluginApi, type ExperimentalPluginRpcHandlerContext } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import {
-  addOutput, applyStall, claim, decide, held, heartbeat, HUMAN_ONLY, insideRoot, isFinal, makeSummary, markOutput, NEEDS_LIMIT, nextDispatches, OUTPUT_KINDS, raiseNeeds, REASONS, reject,
-  serialStore, settle, STATES, stallStep, stationFor, submit, waitsOn, WIP_LIMIT,
-  type Board, type Evidence, type Option, type Output, type Reason, type State, type Ticket,
+  activeCount, addOutput, addPlanTickets, docsProject, applyStall, claim, decide, held, heartbeat, HUMAN_ONLY, insideRoot, isFinal, makeSummary, markOutput, DEFAULT_POOL, NEEDS_LIMIT, nextDispatches, OUTPUT_KINDS, proposePlan, raiseNeeds, REASONS, reject, setArchived,
+  KINDS, serialStore, settle, STATES, stallStep, stationFor, submit, waitsOn,
+  type Board, type Evidence, type Kind, type Option, type Output, type Reason, type State, type Ticket,
 } from "./lib/factory.ts";
 
 export type { Board, Evidence, Output, Ticket };
@@ -20,7 +20,7 @@ export type FactoryState = {
   leaseMs: number;
   threads: Record<string, { status: string; title: string | null }>;
   waits: Record<string, "Byron" | "others">;
-  limits: { wip: number; needs: number };
+  limits: { pool: number; active: number; needs: number };
 };
 
 export const rpcContract = defineRpcContract({
@@ -30,7 +30,9 @@ export const rpcContract = defineRpcContract({
   evidence_log: { input: z.object({ id: z.string(), evidenceId: z.string() }), output: z.object({ text: z.string() }) },
   foreman_open: { input: z.null(), output: z.object({ threadId: z.string() }) },
   foreman_clear: { input: z.null(), output: z.object({ threadId: z.string() }) },
+  set_pool: { input: z.object({ size: z.number().int().min(1).max(50) }), output: z.object({ size: z.number() }) },
   mark: { input: z.object({ id: z.string(), index: z.number().int().min(0) }), output: z.object({ state: z.string() }) },
+  archive: { input: z.object({ id: z.string(), archived: z.boolean() }), output: z.object({ state: z.string() }) },
 });
 
 const CHANGED = "factory-changed";
@@ -53,7 +55,10 @@ function capture(argv: string[], cwd: string, signal?: AbortSignal): Promise<{ e
     };
     child.stdout.on("data", take);
     child.stderr.on("data", take);
-    child.on("error", (e) => take(Buffer.from(`\n[factory] ${e.message}\n`)));
+    child.on("error", (e) => {
+      take(Buffer.from(`\n[factory] ${e.message}\n`));
+      resolve({ exitCode: 1, out: Buffer.concat(chunks).toString("utf8") }); // a bad cwd emits no "close"
+    });
     child.on("close", (code, sig) => {
       const out = Buffer.concat(chunks).toString("utf8") + (size > MAX_LOG ? "\n[factory] output truncated\n" : "");
       resolve({ exitCode: code ?? (sig ? 128 : 1), out });
@@ -78,7 +83,7 @@ function line(t: Ticket, now: number): string {
   const who = t.claim ? `  [${t.claim.station} ${t.claim.threadId}, quiet ${ago(now - t.claim.heartbeatAt)}]` : "";
   const why = t.needs ? `  (${t.needs.kind}: ${t.needs.ask})` : "";
   const ship = t.state === "Shipping" ? `  (waits on ${waitsOn(t)})` : "";
-  return `${t.id.padEnd(5)} ${t.state.padEnd(11)} ${t.title}${t.jira ? ` (${t.jira})` : ""}${who}${why}${ship}`;
+  return `${t.id.padEnd(5)} ${t.state.padEnd(11)} [${t.kind ?? "code"}] ${t.title}${t.jira ? ` (${t.jira})` : ""}${who}${why}${ship}`;
 }
 
 function detail(t: Ticket): string {
@@ -89,6 +94,7 @@ function detail(t: Ticket): string {
   return [
     `${t.id}: ${t.title}`,
     `State: ${t.state}${t.claim ? ` (claimed for ${t.claim.station} by ${t.claim.threadId})` : ""}${t.rework ? " [rework]" : ""}`,
+    `Kind: ${t.kind ?? "code"}`,
     `Repo: ${t.repo}`,
     t.jira ? `Jira: ${t.jira}` : "",
     t.builderThreadId ? `Builder: ${t.builderThreadId}` : "",
@@ -108,26 +114,37 @@ function detail(t: Ticket): string {
 const usage = `Usage:
   bb factory list [--json]
   bb factory show <id> [--json]
-  bb factory add <title> --repo <path> [--jira <KEY>] [--body <text>]
+  bb factory add <title> --repo <path> [--kind <${KINDS.join("|")}>] [--jira <KEY>] [--body <text>]
   bb factory dispatch <id>                 claim the next station and start its worker thread
-  bb factory run <id> -- <command...>      worker: run a command, record exit code + log as evidence
+  bb factory evidence <id> --cmd "<command>"  worker/verifier: run the command yourself first, then record that tool call as evidence
   bb factory submit <id> --note <handoff> --headline "<Done|To do|Waiting on X|Failed>: <one sentence>" [--bullet <fact>]...(max 4)
                                            worker: pass the station gate; the note is for the next worker, the headline and bullets for the human
   bb factory reject <id> --note <why> [--headline ... --bullet ...]  verifier: send back to the builder as rework
   bb factory needs <id> --kind <${REASONS.join("|")}> --ask <text> --option "<label>:<Ready|Build|Verify>"... --next <text> --headline "<Done|To do|Waiting on X|Failed>: <one sentence>" [--bullet <fact>]...(max 4)
   bb factory output <id> <${OUTPUT_KINDS.join("|")}> [<link>] [--reason <text>]  worker: record what the ticket made
+  bb factory plan <JIRA-KEY> --repo <path> [--body <text>]  add a Plan ticket; a plan worker splits the Jira issue into items
+  bb factory propose <id> --item <json>...  plan worker: propose items {title,kind,repo,acceptance}; raises the one approval card
+  bb factory pool [<n>]                    show or set the pool size: max active workers (default ${DEFAULT_POOL})
   bb factory foreman                       show the Foreman (the plugin re-creates it when needed)
 
 Only the human answers Needs human cards, marks outputs final and clears the Foreman, on the Factory board.
 
-Ready tickets start by themselves (WIP ${WIP_LIMIT} in Build + Verify; no new starts at ${NEEDS_LIMIT} Needs human cards).
-Verify starts after Build. Non-final outputs wait in Shipping; Done comes when all are final.`;
+Ready tickets start by themselves (at most the pool size of active workers; set it with "bb factory pool <n>"; no new starts at ${NEEDS_LIMIT} Needs human cards).
+Verify starts after Build. Non-final outputs wait in Shipping (research tickets skip it); Done comes when all are final.`;
 
 export default async function plugin(bb: BbPluginApi) {
   const settings = bb.settings.define({
     leaseMinutes: { type: "number", label: "Lease minutes (quiet this long: nudge; twice this: requeue)", default: 20 },
   });
   const leaseMs = Math.max(1, (await settings.get()).leaseMinutes) * 60_000;
+
+  let pool = (await bb.storage.kv.get<number>("poolSize")) ?? DEFAULT_POOL;
+  const setPool = async (n: number) => {
+    if (!Number.isInteger(n) || n < 1 || n > 50) throw new Error("Pool size must be a whole number from 1 to 50.");
+    await bb.storage.kv.set("poolSize", (pool = n));
+    void pump(); // a bigger pool starts waiting tickets now
+    return n;
+  };
 
   let holders = new Set<string>();
   const prev = new Map<string, State>(); // last seen state per ticket, to spot transitions
@@ -145,8 +162,8 @@ export default async function plugin(bb: BbPluginApi) {
 
   const briefOf = (b: Board) => [
     "# Factory board (injected at session start; `bb factory list` is live)",
-    ...b.tickets.filter((t) => t.state !== "Done" && t.state !== "Dropped").map((t) => line(t, Date.now())),
-    `Done: ${b.tickets.filter((t) => t.state === "Done").length} tickets. Dropped: ${b.tickets.filter((t) => t.state === "Dropped").length}.`,
+    ...b.tickets.filter((t) => t.state !== "Done" && t.state !== "Archived" && t.state !== "Dropped").map((t) => line(t, Date.now())),
+    `Done: ${b.tickets.filter((t) => t.state === "Done").length} tickets. Archived: ${b.tickets.filter((t) => t.state === "Archived").length}. Dropped: ${b.tickets.filter((t) => t.state === "Dropped").length}.`,
   ].join("\n");
 
   /** One line to the Foreman per event that matters; archive workers at Done; start what can start. */
@@ -189,7 +206,7 @@ export default async function plugin(bb: BbPluginApi) {
     try {
       for (;;) {
         again = false;
-        const id = nextDispatches(await store.read()).find((x) => Date.now() - (failed.get(x) ?? 0) > FAIL_BACKOFF);
+        const id = nextDispatches(await store.read(), pool).find((x) => Date.now() - (failed.get(x) ?? 0) > FAIL_BACKOFF);
         if (id === undefined) {
           if (again) continue;
           break;
@@ -211,6 +228,7 @@ export default async function plugin(bb: BbPluginApi) {
     return [
       `You are the factory ${station} worker for ticket ${t.id}. Follow the factory-worker skill.`,
       `The ticket below is your whole context. Run "bb factory show ${t.id}" for the latest copy.`,
+      ...(station === "plan" ? [`Read Jira ${t.jira} (use any Jira tool you have; if you have none, raise a stuck card). Split it into items and run "bb factory propose ${t.id} --item <json>..." once.`] : []),
       "",
       detail(t),
     ].join("\n");
@@ -232,7 +250,7 @@ export default async function plugin(bb: BbPluginApi) {
     }
     try {
       const foreman = await ensureForeman().catch(() => null);
-      // shortcut: `run` executes on the bb server, so workers must share its disk; picks the first connected host. Store a hostId per ticket for multi-machine setups.
+      // shortcut: git SHA is read from the worker's cwd on the bb server, so workers must share its disk; picks the first connected host. Store a hostId per ticket for multi-machine setups.
       const host = (await bb.sdk.hosts.list()).find((h) => h.status === "connected");
       if (host === undefined) throw new Error("No connected host for the worker.");
       // A worker in a repo folder must belong to the project that owns that folder (a personal project cannot use a path workspace).
@@ -265,24 +283,32 @@ export default async function plugin(bb: BbPluginApi) {
     }
   }
 
-  async function runEvidence(id: string, argv: string[], threadId: string | undefined, signal?: AbortSignal) {
+  /** Finds the worker's own tool call in its thread history; the plugin never runs the command. */
+  async function recordEvidence(id: string, cmd: string, threadId: string | undefined) {
     const t = (await store.read()).tickets.find((x) => x.id === id.toUpperCase());
     if (t === undefined) throw new Error(`No ticket ${id}.`);
     if (threadId === undefined || t.claim?.threadId !== threadId) throw new Error(`${t.id}: only the claim holder (${t.claim?.threadId ?? "none"}) can record evidence.`);
+    // shortcut: scans the newest 100 completed items (the host maximum); a matching call older than that is not found, so run it again.
+    const rows = await bb.sdk.threads.events.list({ threadId, types: ["item/completed"], order: "desc", limit: "100" });
+    const call = rows
+      .map((r) => (r.type === "item/completed" ? r.data.item : null))
+      .find((i) => i?.type === "commandExecution" && i.command.trim() === cmd.trim() && i.exitCode !== undefined && i.status !== "pending");
+    if (call?.type !== "commandExecution" || call.exitCode === undefined) throw new Error(`${t.id}: no finished tool call with command \`${cmd}\` in your thread. Run it first with the exact same command text.`);
+    const exitCode = call.exitCode;
+    const out = call.aggregatedOutput ?? "";
     const station = t.claim.station;
-    const { exitCode, out } = await capture(argv, t.repo, signal);
-    const sha = await capture(["git", "rev-parse", "HEAD"], t.repo).then((r) => (r.exitCode === 0 ? r.out.trim() : null));
-    const dirty = await capture(["git", "status", "--porcelain"], t.repo).then((r) => r.exitCode === 0 && r.out.trim() !== "");
+    const sha = await capture(["git", "rev-parse", "HEAD"], call.cwd || t.repo).then((r) => (r.exitCode === 0 ? r.out.trim() : null));
+    const dirty = await capture(["git", "status", "--porcelain"], call.cwd || t.repo).then((r) => r.exitCode === 0 && r.out.trim() !== "");
     const { storageRootPath } = await bb.sdk.threads.storageLocation({ threadId });
     const dir = join(storageRootPath, "factory");
     await mkdir(dir, { recursive: true });
     return store.ticket(id, async (x) => {
-      if (x.claim?.threadId !== threadId) throw new Error(`${x.id}: claim lost while the command ran.`);
+      if (x.claim?.threadId !== threadId) throw new Error(`${x.id}: claim lost while the evidence was recorded.`);
       const e: Evidence = {
         id: `e${x.evidence.length + 1}`,
         threadId,
         station,
-        command: argv.join(" "),
+        command: cmd,
         exitCode,
         sha: sha && dirty ? `${sha}+dirty` : sha,
         logPath: join(dir, `${x.id}-e${x.evidence.length + 1}.log`),
@@ -300,9 +326,13 @@ export default async function plugin(bb: BbPluginApi) {
 
   async function decideAndTell(id: string, index: number) {
     let holder: string | null = null;
-    const { o, t } = await store.ticket(id, (t) => {
+    const { o, t } = await store.write((b) => {
+      const t = b.tickets.find((x) => x.id === id.toUpperCase());
+      if (t === undefined) throw new Error(`No ticket ${id}.`);
       holder = t.claim?.threadId ?? null;
-      return { o: decide(t, index, Date.now()), t: structuredClone(t) };
+      const o = decide(t, index, Date.now());
+      if (o.to === "Done" && t.plan) addPlanTickets(b, t, Date.now()); // approval: items become Ready tickets
+      return { o, t: structuredClone(t) };
     });
     if (holder !== null && o.to === "Dropped") void archiveWorkers(t, holder);
     else if (holder !== null) {
@@ -387,7 +417,7 @@ export default async function plugin(bb: BbPluginApi) {
   const checkedAt = new Map<string, number>();
   async function refreshOutputs(only?: string) {
     for (const t of (await store.read()).tickets) {
-      if (t.state === "Done" || t.state === "Dropped" || (only !== undefined && t.id !== only)) continue;
+      if (t.state === "Done" || t.state === "Archived" || t.state === "Dropped" || (only !== undefined && t.id !== only)) continue;
       for (const [i, o] of t.outputs.entries()) {
         const key = `${t.id}#${i}`;
         if (o.final || (o.kind !== "pr" && o.kind !== "commit")) continue;
@@ -415,7 +445,7 @@ export default async function plugin(bb: BbPluginApi) {
       if (th) threads[threadId] = { status: th.archivedAt ? "archived" : th.status, title: th.title };
     }));
     const waits = Object.fromEntries(board.tickets.flatMap((t) => { const w = t.state === "Shipping" ? waitsOn(t) : null; return w ? [[t.id, w]] : []; }));
-    return { tickets: board.tickets, foremanThreadId: await getForeman(), leaseMs, threads, waits, limits: { wip: WIP_LIMIT, needs: NEEDS_LIMIT } };
+    return { tickets: board.tickets, foremanThreadId: await getForeman(), leaseMs, threads, waits, limits: { pool, active: activeCount(board), needs: NEEDS_LIMIT } };
   }
 
   {
@@ -443,6 +473,8 @@ export default async function plugin(bb: BbPluginApi) {
     },
     foreman_open: async () => ({ threadId: await ensureForeman() }),
     foreman_clear: async (_, ctx) => (human(ctx), { threadId: await clearForeman() }),
+    set_pool: async ({ size }, ctx) => (human(ctx), { size: await setPool(size) }),
+    archive: async ({ id, archived }, ctx) => (human(ctx), { state: await store.ticket(id, (t) => setArchived(t, archived, Date.now())) }),
     mark: async ({ id, index }, ctx) => (human(ctx), { state: await store.ticket(id, (t) => (markOutput(t, index, Date.now()), t.state)) }),
   });
 
@@ -489,20 +521,23 @@ export default async function plugin(bb: BbPluginApi) {
     commands: [
       { name: "list", summary: "List tickets", usage: "bb factory list [--json]" },
       { name: "show", summary: "Show one ticket with its evidence", usage: "bb factory show <id> [--json]" },
-      { name: "add", summary: "Add a Ready ticket", usage: "bb factory add <title> --repo <path> [--jira <KEY>] [--body <text>]" },
+      { name: "add", summary: "Add a Ready ticket", usage: `bb factory add <title> --repo <path> [--kind <${KINDS.join("|")}>] [--jira <KEY>] [--body <text>]` },
       { name: "dispatch", summary: "Claim the next station and start its worker", usage: "bb factory dispatch <id>" },
-      { name: "run", summary: "Run a command and record it as evidence", usage: "bb factory run <id> -- <command...>" },
+      { name: "evidence", summary: "Record a finished tool call from your own thread as evidence", usage: "bb factory evidence <id> --cmd <command>" },
       { name: "submit", summary: "Pass the station gate", usage: `bb factory submit <id> --note <handoff> --headline "<Done|To do|Waiting on X|Failed>: <one sentence>" [--bullet <fact>]...(max 4)` },
       { name: "reject", summary: "Verifier: send back as rework", usage: "bb factory reject <id> --note <why> [--headline <text> --bullet <fact>...]" },
       { name: "needs", summary: "Raise a Needs human card", usage: `bb factory needs <id> --kind <${REASONS.join("|")}> --ask <text> --option "<label>:<state>"... --next <text> --headline "<Done|To do|Waiting on X|Failed>: <one sentence>" [--bullet <fact>]...(max 4)` },
       { name: "output", summary: "Record what the ticket made", usage: `bb factory output <id> <${OUTPUT_KINDS.join("|")}> [<link>] [--reason <text>]` },
+      { name: "plan", summary: "Add a Plan ticket for a Jira key", usage: "bb factory plan <JIRA-KEY> --repo <path> [--body <text>]" },
+      { name: "propose", summary: "Plan worker: propose the breakdown", usage: "bb factory propose <id> --item <json>..." },
+      { name: "archive", summary: "Hide a Done ticket (Archived)", usage: "bb factory archive <id>" },
+      { name: "unarchive", summary: "Move an Archived ticket back to Done", usage: "bb factory unarchive <id>" },
+      { name: "pool", summary: "Show or set the pool size (max active workers)", usage: "bb factory pool [<n>]" },
       { name: "foreman", summary: "Show the Foreman", usage: "bb factory foreman" },
     ],
     async run(argv, ctx) {
-      const dash = argv.indexOf("--");
-      const head = dash === -1 ? argv : argv.slice(0, dash);
-      const json = head.includes("--json");
-      const [command, id, ...args] = head.filter((a) => a !== "--json");
+      const json = argv.includes("--json");
+      const [command, id, ...args] = argv.filter((a) => a !== "--json");
       const ok = (value: unknown, out: string) => ({ exitCode: 0, stdout: json ? JSON.stringify(value) : out });
       const now = Date.now();
       try {
@@ -521,18 +556,20 @@ export default async function plugin(bb: BbPluginApi) {
             return ok(t, `${detail(t)}\n\nLog:\n${t.log.map((l) => `  ${new Date(l.at).toLocaleTimeString()} ${l.text}`).join("\n")}`);
           }
           case "add": {
-            const f = flags(args, ["repo", "jira", "body"]);
+            const f = flags(args, ["repo", "jira", "body", "kind"]);
             const title = [id ?? "", ...f.rest].join(" ").trim();
             if (title === "" || f.one("repo") === "") break;
             // The command runs in the bb server process, so a relative path would resolve against its cwd, not the caller's.
             if (!isAbsolute(f.one("repo"))) throw new Error("--repo must be an absolute path.");
+            const kind = (f.one("kind") || "code") as Kind;
+            if (!KINDS.includes(kind)) throw new Error(`--kind must be one of ${KINDS.join(", ")}.`);
             const repo = await realpath(f.one("repo"));
             if (!(await stat(repo)).isDirectory()) throw new Error(`${repo} is not a directory.`);
             const projectId = ctx.projectId ?? (await bb.sdk.projects.list({ includePersonal: true })).find((p) => p.kind === "personal")?.id;
             if (projectId === undefined) throw new Error("No project for this ticket.");
             const t = await store.write((b) => {
               const t: Ticket = {
-                id: `F-${b.nextId++}`, title, body: f.one("body"), jira: f.one("jira") || null, repo, projectId, state: "Ready",
+                id: `F-${b.nextId++}`, title, kind, body: f.one("body"), jira: f.one("jira") || null, repo, projectId, state: "Ready",
                 claim: null, builderThreadId: null, rework: false, attempts: 0, handoff: "", summary: null, evidence: [], needs: null, outputs: [],
                 log: [{ at: now, text: "added" }],
               };
@@ -541,16 +578,39 @@ export default async function plugin(bb: BbPluginApi) {
             });
             return ok(t, `Added ${line(t, now)}`);
           }
+          case "plan": {
+            const f = flags(args, ["repo", "body"]);
+            if (!id || !/^[A-Z][A-Z0-9]+-\d+$/.test(id) || !isAbsolute(f.one("repo"))) break;
+            const repo = await realpath(f.one("repo"));
+            const projectId = ctx.projectId ?? (await bb.sdk.projects.list({ includePersonal: true })).find((p) => p.kind === "personal")?.id;
+            if (projectId === undefined) throw new Error("No project for this ticket.");
+            const t = await store.write((b) => {
+              const t: Ticket = {
+                id: `F-${b.nextId++}`, title: `Plan ${id}`, body: f.one("body"), jira: id, repo, projectId, state: "Plan",
+                claim: null, builderThreadId: null, rework: false, attempts: 0, handoff: "", summary: null, evidence: [], needs: null, outputs: [],
+                log: [{ at: now, text: "added" }],
+              };
+              b.tickets.push(t);
+              return t;
+            });
+            return ok(t, `Added ${line(t, now)}`);
+          }
+          case "propose": {
+            if (!id) break;
+            const items = flags(args, ["item"]).all("item");
+            const t = await store.ticket(id, (t) => { proposePlan(t, ctx.threadId, items, now); t.summary = makeSummary("To do: approve the breakdown", [`${items.length} items proposed`], now); return structuredClone(t); });
+            return ok(t, `${t.id} is now in Needs human with the breakdown. Stop and wait for the answer.`);
+          }
           case "dispatch": {
             if (!id) break;
             const threadId = await dispatch(id);
             return ok({ threadId }, `${id.toUpperCase()} dispatched to ${threadId}`);
           }
-          case "run": {
-            const cmd = dash === -1 ? [] : argv.slice(dash + 1);
-            if (!id || cmd.length === 0) break;
-            const e = await runEvidence(id, cmd, ctx.threadId, ctx.signal);
-            return { exitCode: e.exitCode, stdout: json ? JSON.stringify(e) : `${e.tail}\n[factory] ${id.toUpperCase()} evidence ${e.id}: exit ${e.exitCode}, sha ${e.sha ?? "-"}, log ${e.logPath}` };
+          case "evidence": {
+            const cmd = flags(args, ["cmd"]).one("cmd");
+            if (!id || cmd === "") break;
+            const e = await recordEvidence(id, cmd, ctx.threadId);
+            return { exitCode: 0, stdout: json ? JSON.stringify(e) : `[factory] ${id.toUpperCase()} evidence ${e.id}: exit ${e.exitCode}, sha ${e.sha ?? "-"}, log ${e.logPath}` };
           }
           case "submit":
           case "reject": {
@@ -595,6 +655,16 @@ export default async function plugin(bb: BbPluginApi) {
           case "decide":
           case "mark":
             return { exitCode: 1, stderr: HUMAN_ONLY[command] };
+          case "archive":
+          case "unarchive": {
+            if (!id) break;
+            const state = await store.ticket(id, (t) => setArchived(t, command === "archive", now));
+            return ok({ id: id.toUpperCase(), state }, `${id.toUpperCase()} is now ${state}.`);
+          }
+          case "pool": {
+            if (id) await setPool(Number(id));
+            return ok({ pool }, `Pool size ${pool}: at most ${pool} active workers; extra Ready tickets wait.`);
+          }
           case "foreman": {
             if (id === "--clear") return { exitCode: 1, stderr: "Refused: clear the Foreman on the Factory board." };
             const threadId = await ensureForeman();
@@ -607,4 +677,14 @@ export default async function plugin(bb: BbPluginApi) {
       }
     },
   });
+
+  // One-time move of old report links (bb-plugin-factory/docs/ and plugin-factory/docs/) to the per-project path.
+  // Runs last: a store write calls onBoard, which needs everything above to exist.
+  for (const t of (await store.read()).tickets) {
+    const old = /\/bb-plugin-factory\/(plugin-factory\/)?docs\//;
+    const to = `/bb-plugin-factory/${docsProject(t.repo)}/docs/`;
+    if (t.outputs.some((o) => old.test(o.link) && !o.link.includes(to))) {
+      await store.ticket(t.id, (x) => x.outputs.forEach((o) => { o.link = o.link.replace(old, to); }));
+    }
+  }
 }

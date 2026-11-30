@@ -3,7 +3,8 @@ import assert from "node:assert/strict";
 import { mkdtemp, mkdir, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { addOutput, applyStall, claim, decide, DROP, insideRoot, makeSummary, markOutput, nextDispatches, raiseNeeds, reject, serialStore, settle, stallStep, submit, waitsOn, type Board, type Ticket } from "./factory.ts";
+import { artifactHref, stampAt } from "./stamp.ts";
+import { addOutput, addPlanTickets, applyStall, proposePlan, claim, decide, DROP, insideRoot, makeSummary, markOutput, nextDispatches, raiseNeeds, reject, serialStore, setArchived, settle, stallStep, submit, waitsOn, type Board, type Ticket } from "./factory.ts";
 
 const ticket = (): Ticket => ({
   id: "F-1", title: "t", body: "", jira: null, repo: "/r", projectId: "p", state: "Ready", claim: null,
@@ -58,7 +59,7 @@ test("output gate: valid kinds only, none needs a reason, pr needs a PR URL, onl
   assert.throws(() => addOutput(t, "v", "none", "", " ", 6), /reason/);
   assert.throws(() => addOutput(t, "v", "pr", "https://example.com/x", "", 6), /pull/);
   assert.throws(() => addOutput(t, "x", "report", "/r.md", "", 6), /only the thread/);
-  assert.equal(addOutput(t, "v", "report", "/r.md", "", 6).final, true);
+  assert.equal(addOutput(t, "v", "report", "/x/bb-plugin-factory/r/docs/F-1-r.md", "", 6).final, true);
   assert.equal(addOutput(t, "v", "commit", "abc123", "", 6).final, false);
 });
 
@@ -92,6 +93,38 @@ test("auto-dispatch: free Verify always; Ready up to WIP 2, rework first; none w
   assert.deepEqual(nextDispatches(b), []);
   b.tickets.pop();
   assert.deepEqual(nextDispatches(b), ["F-1"]);
+});
+
+test("pool size caps active workers; extra Ready tickets wait", () => {
+  const mk = (id: string, state: Ticket["state"], claimed = false): Ticket => ({ ...ticket(), id, repo: `/r/${id}`, state, claim: claimed ? { station: "build", threadId: "x", since: 0, heartbeatAt: 0, nudgedAt: null } : null });
+  const ready = ["a", "b", "c", "d", "e"].map((x) => mk(x, "Ready"));
+  assert.deepEqual(nextDispatches({ nextId: 9, tickets: ready }, 3), ["a", "b", "c"]);
+  assert.deepEqual(nextDispatches({ nextId: 9, tickets: [mk("p", "Plan", true), mk("q", "Verify", true), ...ready] }, 3), ["a"]);
+  assert.deepEqual(nextDispatches({ nextId: 9, tickets: [mk("p", "Build", true), mk("v", "Verify"), ...ready] }, 1), []); // free Verify waits too
+  assert.deepEqual(nextDispatches({ nextId: 9, tickets: [mk("p", "Build", true), mk("v", "Verify"), ...ready] }, 2), ["v"]);
+});
+
+test("report and doc outputs need the per-project docs path", () => {
+  const t = { ...ticket(), id: "F-12" };
+  claim(t, "b", 1);
+  assert.throws(() => addOutput(t, "b", "report", "/x/bb-plugin-factory/docs/F-12-a.md", "", 2), /docs\/F-12-/);
+  assert.throws(() => addOutput(t, "b", "doc", "/x/bb-plugin-factory/r/docs/F-11-a.md", "", 2), /docs\/F-12-/);
+  assert.throws(() => addOutput(t, "b", "report", "/x/bb-plugin-factory/plugin-factory/docs/F-12-a.md", "", 2), /bb-plugin-factory\/r\/docs/); // <project> is the repo folder name
+  assert.equal(addOutput(t, "b", "report", "/x/bb-plugin-factory/r/docs/F-12-pool.md", "", 2).kind, "report");
+});
+
+test("only code tickets lock the repo; research skips Shipping", () => {
+  const mk = (id: string, state: Ticket["state"], kind?: Ticket["kind"]): Ticket => ({ ...ticket(), id, repo: "/same", state, kind });
+  assert.deepEqual(nextDispatches({ nextId: 9, tickets: [mk("F-1", "Build", "code"), mk("F-2", "Ready", "code"), mk("F-3", "Ready", "doc")] }), ["F-3"]);
+  assert.deepEqual(nextDispatches({ nextId: 9, tickets: [mk("F-1", "Build", "research"), mk("F-2", "Ready")] }), ["F-2"]);
+  // A claimed code ticket paused in Needs human still holds the repo and a pool slot.
+  const paused = { ...mk("F-1", "Needs human", "code"), claim: { station: "build" as const, threadId: "x", since: 0, heartbeatAt: 0, nudgedAt: null } };
+  assert.deepEqual(nextDispatches({ nextId: 9, tickets: [paused, mk("F-2", "Ready", "code")] }), []);
+  assert.deepEqual(nextDispatches({ nextId: 9, tickets: [paused, { ...mk("F-2", "Ready", "code"), repo: "/other" }] }, 1), []);
+  const r = verifying();
+  r.kind = "research";
+  addOutput(r, "v", "commit", "abc123", "", 6); // a commit is non-final, so a code ticket would ship
+  assert.equal(submit(r, "v", "", 7), "Done");
 });
 
 test("reject sends rework back to the old builder only", () => {
@@ -230,4 +263,52 @@ test("auto-dispatch: at most one active ticket per repo", () => {
   b.tickets[0].state = "Done";
   b.tickets[0].claim = null;
   assert.deepEqual(nextDispatches(b), ["F-2", "F-3"]);
+});
+
+test("plan: propose raises one card; approve adds Ready tickets; bad items are refused", () => {
+  const t = { ...ticket(), state: "Plan" as const, jira: "DB-1" };
+  claim(t, "p1", 0);
+  const item = JSON.stringify({ title: "Fix A", kind: "code", repo: "/r/a", acceptance: "tests pass" });
+  assert.throws(() => proposePlan(t, "p1", [JSON.stringify({ title: "x", kind: "bogus", repo: "/r", acceptance: "a" })], 1), /kind/);
+  assert.throws(() => proposePlan(t, "p1", ["nope"], 1), /JSON/);
+  assert.throws(() => submit(t, "p1", "n", 1), /propose/);
+  proposePlan(t, "p1", [item], 1);
+  assert.equal(t.state, "Needs human");
+  const b: Board = { nextId: 5, tickets: [t] };
+  const o = decide(t, 0, 2);
+  assert.equal(o.to, "Done");
+  assert.deepEqual(addPlanTickets(b, t, 2), ["F-5"]);
+  assert.equal(b.tickets[1].state, "Ready");
+  assert.equal(b.tickets[1].repo, "/r/a");
+  assert.equal(b.tickets[1].kind, "code");
+  assert.match(b.tickets[1].body, /tests pass/);
+});
+
+test("plan: Plan tickets are dispatched and requeue to Plan", () => {
+  const t = { ...ticket(), state: "Plan" as const };
+  assert.deepEqual(nextDispatches({ nextId: 2, tickets: [t] }), [t.id]);
+  claim(t, "p1", 0);
+  applyStall(t, "requeue", 1);
+  assert.equal(t.state, "Plan");
+});
+
+test("stampAt: Done shows the time of the -> Done log entry; others show the last entry", () => {
+  const t = { ...ticket(), state: "Done" as const, log: [{ at: 1, text: "added" }, { at: 5, text: "verify passed by p2 -> Done" }, { at: 9, text: "note" }] };
+  assert.equal(stampAt(t), 5);
+  assert.equal(stampAt({ ...t, state: "Ready" }), 9);
+  assert.equal(stampAt({ ...t, log: [] }), null);
+});
+
+test("archive and unarchive: only Done <-> Archived; the card link skips none outputs", () => {
+  const t = ticket();
+  assert.throws(() => setArchived(t, true, 1), /only a Done ticket/);
+  t.state = "Done";
+  assert.equal(setArchived(t, true, 2), "Archived");
+  assert.throws(() => setArchived(t, true, 3), /only a Done ticket/);
+  assert.equal(setArchived(t, false, 4), "Done");
+  assert.throws(() => setArchived(t, false, 5), /only a Archived ticket/);
+  assert.equal(artifactHref({ repo: "/r", outputs: [{ kind: "none", link: "" }] }), null);
+  assert.equal(artifactHref({ repo: "/r", outputs: [{ kind: "pr", link: "https://github.com/a/b/pull/1" }] }), "https://github.com/a/b/pull/1");
+  assert.equal(artifactHref({ repo: "/r", outputs: [{ kind: "doc", link: "bb-plugin-factory/p/docs/F-1-x.md" }] }), "file:///r/bb-plugin-factory/p/docs/F-1-x.md");
+  assert.equal(artifactHref({ repo: "/r", outputs: [{ kind: "doc", link: "/r/bb-plugin-factory/r/docs/F-1-x.md" }] }), "file:///r/bb-plugin-factory/r/docs/F-1-x.md");
 });

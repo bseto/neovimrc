@@ -22,7 +22,7 @@ own kv, skills and memory tags.
   ticket repo, under the Foreman, with parent notifications `stuck`. Rework
   goes back to the old builder thread.
 - The plugin starts work by itself: free Verify tickets always, Ready tickets
-  up to WIP 2 (Build + Verify) and one active ticket per repo, none while 5 Needs human cards wait.
+  up to the pool size (max active workers; default 2; `bb factory pool <n>` or the board) and one active ticket per repo, none while 5 Needs human cards wait.
 - Lease: thread activity is the heartbeat. Quiet for one lease: nudge. Two
   leases: requeue and stop the thread. Third stall: Needs human (`stuck`).
 - `run <id> -- <cmd>` runs the command (no shell) in the repo. It records the

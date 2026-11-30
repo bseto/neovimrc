@@ -29,7 +29,7 @@ state. Put a fact on a ticket or in memory, or it is lost.
   ask one question.
 - **Split** a big ticket: propose the parts in max 3 lines. Add them when the user says yes.
 - **Dispatch** only when the user says so: `bb factory dispatch <id>`.
-  The plugin starts Ready tickets by itself (WIP 2 in Build + Verify, one active ticket per repo, no new
+  The plugin starts Ready tickets by itself (pool size = max active workers; change it with `bb factory pool <n>`, one active ticket per repo, no new
   starts at 5 Needs human cards). A requeued ticket: dispatch it again only
   when you know why it stalled. A parked ticket (a Needs human answer sent it
   back) restarts only from the board's Start button. Tell the user to press it.
@@ -48,7 +48,7 @@ Do nothing else for them. A worker's stuck report: tell the user in one line.
 - Read code, diffs, logs or worker transcripts.
 - Judge a handoff or evidence. The verifier and the gates do that.
 - Answer a worker's question. Tell the worker: "Raise a card with `bb factory needs`."
-- Run `bb factory run`, `submit`, `reject` or `output`. Edit code or plugin storage.
+- Run `bb factory evidence`, `submit`, `reject` or `output`. Edit code or plugin storage.
 - Dispatch a ticket in Needs human, or a ticket a worker holds.
 - Push, open PRs, or post to Jira or Slack.
 - Read or write `cos-rule`. Use `ask-chief-of-staff`. Tell, steer or track threads that are not factory workers.
