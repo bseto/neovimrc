@@ -1188,6 +1188,56 @@ function TicketWindow({ s, id, act, rpc, report, refetch, compact, open, items, 
   );
 }
 
+/** Read view of one Plan draft: rendered plan text, repo, kind, dependsOn, design link; Mark ready and Edit (Items page). */
+function DraftWindow({ s, planId, draftKey, rpc, report, refetch, compact, open, items, close }: { s: FactoryState; planId: string; draftKey: string; rpc: Rpc; report: (e: unknown) => void; refetch: () => void; compact: boolean; open: (id: string) => void; items: (id: string) => void; close: () => void }) {
+  const plan = s.tickets.find((x) => x.id === planId);
+  const drafts = plan?.drafts ?? [];
+  const d = drafts.find((x) => x.key === draftKey);
+  const closeRef = useDialogClose(`${planId}/${draftKey}`, close);
+  const [busy, setBusy] = useState(false);
+  const gone = plan === undefined || d === undefined;
+  useEffect(() => { if (gone) close(); }, [gone]); // the draft was marked ready or removed on a refetch
+  if (gone) return null;
+  const order = draftGraph(drafts).nodes;
+  const deps = d.dependsOn ?? [];
+  const dep = deps.find((k) => drafts.some((x) => x.key === k));
+  const design = d.design || designOf(plan, s.designDocs);
+  const mark = () => { setBusy(true); rpc.call("mark_ready", { id: plan.id, key: d.key }).then(() => { refetch(); close(); }, report).finally(() => setBusy(false)); };
+  const btn = "border px-2.5 py-1 text-xs font-semibold hover:bg-state-hover disabled:cursor-not-allowed disabled:opacity-50";
+  return (
+    <>
+      <div className="absolute inset-0 z-40 bg-black/60" onClick={close} />
+      <div role="dialog" aria-modal="true" aria-label={`Draft ${d.key} ${d.title}`} style={colAccent("Plan")}
+        className={cn("cos-board absolute z-50 flex flex-col border border-dashed bg-card text-sm shadow-2xl", compact ? "inset-x-0 bottom-0 top-12" : "left-1/2 top-1/2 h-[min(800px,calc(100%-48px))] w-[min(900px,calc(100%-48px))] -translate-x-1/2 -translate-y-1/2")}>
+        {compact ? null : <Corners />}
+        <header className="flex shrink-0 items-start gap-3 border-b border-border px-4 pb-3 pt-4 md:px-5">
+          <div className="flex min-w-0 flex-1 flex-col gap-2">
+            <div className="flex min-w-0 flex-wrap items-center gap-2 text-[11px]">
+              <span className="fx-mono text-muted-foreground">{plan.id}</span>
+              <span className="fx-tag" style={{ color: "var(--fx-plan)", borderColor: "var(--fx-plan)" }}>Draft</span>
+              <span className="fx-mono text-muted-foreground">{order.findIndex((n) => n.key === d.key) + 1}/{order.length}</span>
+              <span className="fx-tag">{d.kind}</span>
+              <span className="border border-input px-1.5 py-0.5" title={d.repo}>{repoTagOf(d)}</span>
+              {design ? <a href={design} target="_blank" rel="noreferrer" title={design} className="border border-input px-1.5 py-0.5 font-semibold hover:bg-state-hover hover:underline">Design doc ↗</a> : null}
+            </div>
+            <h2 className="break-words text-2xl font-bold leading-tight md:text-3xl" style={{ fontFamily: "var(--fx-head)", color: "var(--cos-ac)" }}>{d.title}</h2>
+            {deps.length ? <span className="fx-mono break-words text-[11px] text-muted-foreground">after: {deps.join(", ")}</span> : null}
+          </div>
+          <button ref={closeRef} type="button" aria-label="Close" className="p-1 text-muted-foreground hover:text-foreground" onClick={close}><Icon name="X" className="size-5" /></button>
+        </header>
+        <div className="min-h-0 flex-1 overflow-y-auto px-4 py-5 md:px-5">
+          {d.body.trim() ? <div className="fx-desc min-w-0 break-words text-[13px] leading-relaxed"><Markdown content={d.body} /></div> : <p className="text-muted-foreground">No plan text.</p>}
+        </div>
+        <footer className="flex shrink-0 flex-wrap items-center gap-2 border-t border-border px-4 py-3 md:px-5">
+          <button type="button" disabled={!!dep || busy} title={dep ? `Mark ${dep} ready first` : `Make ${d.key} a Ready ticket`} className={btn} style={{ color: "var(--fx-plan)", borderColor: "var(--fx-plan)" }} onClick={mark}>{busy ? "Marking…" : "Mark ready"}</button>
+          <button type="button" className={cn(btn, "border-input")} onClick={() => items(plan.id)}>Edit</button>
+          <span className="ml-auto text-[11px] text-muted-foreground">Planned in <button type="button" className="hover:underline" style={{ color: "var(--fx-plan)" }} onClick={() => open(plan.id)}>{plan.id} · {plan.title}</button></span>
+        </footer>
+      </div>
+    </>
+  );
+}
+
 const DRAFT_KINDS: Draft["kind"][] = ["code", "research", "review", "plan", "doc"];
 type DraftForm = { title: string; kind: Draft["kind"]; repo: string; project: string; plan: string; checks: string; deps: string };
 const formOf = (d: Draft): DraftForm => { const p = splitPlan(d.body); return { title: d.title, kind: d.kind, repo: d.repo, project: d.project ?? "", plan: p.plan, checks: p.checks.join("\n"), deps: (d.dependsOn ?? []).join(", ") }; };
@@ -1387,6 +1437,7 @@ function FactoryPage() {
   const [view, setView] = useState<{ id: string; index: number } | null>(null);
   const [ticketId, setTicketId] = useState<string | null>(null);
   const [itemsId, setItemsId] = useState<string | null>(null);
+  const [draft, setDraft] = useState<{ planId: string; key: string } | null>(null);
   const [busy, setBusy] = useState<"handoff" | "reload" | null>(null);
   const run = (k: "handoff" | "reload") => {
     setBusy(k);
@@ -1441,7 +1492,7 @@ function FactoryPage() {
             </p>
           ) : (
             <>
-              {tab !== "floor" ? <div className={cn("min-h-0", tab === "both" ? "flex-[3]" : "flex-1")}><BoardView s={data} now={now} act={act} showArchived={showArchived} openTicket={setTicketId} openDraft={(id) => setTicketId(id) /* shortcut: opens the plan ticket window; item draft-window adds the draft view */} rpc={rpc} report={report} refetch={refetch} /></div> : null}
+              {tab !== "floor" ? <div className={cn("min-h-0", tab === "both" ? "flex-[3]" : "flex-1")}><BoardView s={data} now={now} act={act} showArchived={showArchived} openTicket={setTicketId} openDraft={(planId, key) => setDraft({ planId, key })} rpc={rpc} report={report} refetch={refetch} /></div> : null}
               {tab !== "board" ? <div className={cn("min-h-0 overflow-y-auto", tab === "both" ? "mt-3 flex-[2]" : "flex-1")}><FloorView s={data} now={now} rpc={rpc} report={report} refetch={refetch} /></div> : null}
             </>
           )}
@@ -1450,6 +1501,7 @@ function FactoryPage() {
       </div>
       {models !== null && data !== null ? <SettingsDrawer s={data} target={models} rpc={rpc} report={report} refetch={refetch} close={() => setModels(null)} /> : null}
       {ticketId !== null && data !== null ? <TicketWindow s={data} id={ticketId} act={act} rpc={rpc} report={report} refetch={refetch} compact={paneCompact} open={setTicketId} items={(id) => { setTicketId(null); setItemsId(id); }} close={() => setTicketId(null)} /> : null}
+      {draft !== null && data !== null ? <DraftWindow s={data} planId={draft.planId} draftKey={draft.key} rpc={rpc} report={report} refetch={refetch} compact={paneCompact} open={(id) => { setDraft(null); setTicketId(id); }} items={(id) => { setDraft(null); setItemsId(id); }} close={() => setDraft(null)} /> : null}
       {itemsId !== null && data !== null ? <ItemsPage s={data} id={itemsId} act={act} rpc={rpc} report={report} refetch={refetch} compact={paneCompact} open={(id) => { setItemsId(null); setTicketId(id); }} close={() => setItemsId(null)} /> : null}
       {view === null ? null : <OutputViewer key={`${view.id}/${view.index}`} {...view} close={() => setView(null)} />}
       {fetchError === null && actionError === null ? null : (
