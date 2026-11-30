@@ -317,7 +317,7 @@ test("build submit: the plugin's own repo builds first (fail -> rework); other r
   assert.match(await built(), /plugin build/);
   const g = await tk("F-2");
   assert.equal(g.state, "Verify");
-  assert.ok(g.log.some((l) => l.text === "reloaded for verify"));
+  assert.ok(g.log.some((l) => l.text === "reload queued for verify"));
 });
 
 test("add --kind plan starts in Plan, with no Jira key", async () => {
@@ -327,4 +327,46 @@ test("add --kind plan starts in Plan, with no Jira key", async () => {
   const id = JSON.parse(a.stdout!).id as string;
   const t = (await kv.get<Board>("board"))!.tickets.find((x) => x.id === id)!;
   assert.deepEqual([t.state, t.jira], ["Plan", null]);
+});
+
+test("own-repo build pass: reload is queued, and no verifier spawns before it", async () => {
+  const { chmod } = await import("node:fs/promises");
+  const { dirname } = await import("node:path");
+  const dir = await realpath(await mkdtemp(join(tmpdir(), "factory-bb-")));
+  const fake = join(dir, "bb");
+  await writeFile(fake, "#!/bin/sh\nexit 0\n");
+  await chmod(fake, 0o755);
+  const saved = process.env.BB_CLI;
+  process.env.BB_CLI = fake;
+  try {
+    const own = dirname(import.meta.dirname!);
+    const ev = { id: "e1", threadId: "w", station: "build", command: "c", exitCode: 0, sha: "s", logPath: "l", logHash: "h", tail: "", at: 1, check: true };
+    const t: Ticket = {
+      id: "F-1", title: "t", body: "", jira: null, repo: own, projectId: "p", state: "Build",
+      claim: { station: "build", threadId: "w", since: 0, heartbeatAt: 0, nudgedAt: null },
+      builderThreadId: null, rework: false, attempts: 0, handoff: "", summary: null, evidence: [ev as never], needs: null, outputs: [], log: [],
+    };
+    const { bb, harness } = createFakePluginHost({
+      pluginId: "factory",
+      sdk: {
+        plugins: { reload: async () => ({}) },
+        hosts: { list: async () => [{ id: "h", status: "connected" }] },
+        projects: { list: async () => [{ id: "p", kind: "personal", sources: [{ path: own }] }] },
+        threads: { spawn: async () => ({ id: "v" }), send: async () => ({}), get: async () => ({ archivedAt: null, status: "idle" }), archive: async () => ({}) },
+      },
+    });
+    await bb.storage.kv.set("board", { nextId: 2, tickets: [t] } satisfies Board);
+    await bb.storage.kv.set("foremanThreadId", "fore");
+    await plugin(bb);
+    const r = await harness.behavior.runCli(["submit", "F-1", "--note", "n", "--headline", "Done: x"], { threadId: "w" });
+    assert.equal(r.exitCode, 0, r.stderr);
+    await new Promise((x) => setTimeout(x, 700)); // reloadSoon waits 500 ms
+    assert.equal(harness.inspection.sdk.callsTo("plugins.reload").length, 1);
+    assert.equal(harness.inspection.sdk.callsTo("threads.spawn").length, 0);
+    const g = (await bb.storage.kv.get<Board>("board"))!.tickets[0];
+    assert.deepEqual([g.state, g.claim], ["Verify", null]);
+    assert.ok(g.log.some((l) => l.text === "reload queued for verify"));
+  } finally {
+    if (saved === undefined) delete process.env.BB_CLI; else process.env.BB_CLI = saved;
+  }
 });

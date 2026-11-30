@@ -307,8 +307,10 @@ export default async function plugin(bb: BbPluginApi) {
   // Auto-dispatch, one at a time; a failed ticket waits FAIL_BACKOFF before the next try.
   let pumping = false;
   let again = false;
+  let reloading = false; // set before an own-repo submit; pump() waits, the reloaded instance's loop calls it
   const failed = new Map<string, number>();
   async function pump() {
+    if (reloading) return;
     if (pumping) return void (again = true);
     pumping = true;
     try {
@@ -554,7 +556,7 @@ export default async function plugin(bb: BbPluginApi) {
     const r = await capture([process.env.BB_CLI || "bb", "plugin", "build", SELF], SELF);
     if (r.exitCode !== 0) throw new Error(`Build failed. Run \`${RELOAD_COMMAND}\` by hand.\n${r.out.slice(-1500)}`);
   }
-  const reloadSoon = () => void setTimeout(() => void bb.sdk.plugins.reload({ pluginId: bb.pluginId }).catch((e) => bb.log.warn(`reload: ${e}`)), 500);
+  const reloadSoon = () => void setTimeout(() => void bb.sdk.plugins.reload({ pluginId: bb.pluginId }).catch((e) => ((reloading = false), bb.log.warn(`reload: ${e}`))), 500);
   bb.events.on("thread.idle", ({ thread }) => {
     if (archiveLater.delete(thread.id)) void bb.sdk.threads.archive({ threadId: thread.id }).catch(() => {});
     if (thread.id !== foremanId) return;
@@ -853,7 +855,7 @@ export default async function plugin(bb: BbPluginApi) {
             const note = f.one("note");
             // A summary is required on submit and optional on reject; it is checked before the ticket moves.
             const summary = command === "submit" || f.one("headline") ? makeSummary(f.one("headline"), f.all("bullet"), now) : null;
-            // The plugin's own repo: build now, so the reload below happens before the verifier starts. A failed build is rework.
+            // The plugin's own repo: build now. The submit write sets `reloading`, so no verifier starts before the reload. A failed build is rework.
             const cur = command === "submit" ? (await store.read()).tickets.find((x) => x.id === id.toUpperCase()) : undefined;
             const own = cur?.claim?.station === "build" && cur.claim.threadId === ctx.threadId && cur.repo === dirname(SELF);
             if (own) {
@@ -861,19 +863,21 @@ export default async function plugin(bb: BbPluginApi) {
               if (r.exitCode !== 0) {
                 const why = `The plugin build failed before verify. Fix it and submit again.\n${r.out.slice(-1500)}`;
                 await store.ticket(id, (t) => {
+                  if (t.claim?.threadId !== ctx.threadId) throw new Error(`${t.id} is no longer claimed by you.`);
                   t.state = "Ready"; t.rework = true; t.builderThreadId = ctx.threadId ?? null; t.handoff = `Rework: ${why}`; t.claim = null;
                   t.log.push({ at: now, text: "build failed before verify; sent back to the builder" });
                 });
                 return { exitCode: 1, stderr: `[factory] ${why}` };
               }
             }
+            if (own) reloading = true;
             const t = await store.ticket(id, (t) => {
-              if (own) t.log.push({ at: now, text: "reloaded for verify" });
+              if (own) t.log.push({ at: now, text: "reload queued for verify" });
               if (command === "submit") submit(t, ctx.threadId, note, now);
               else reject(t, ctx.threadId, note, now);
               if (summary) t.summary = summary;
               return structuredClone(t);
-            });
+            }).catch((e) => ((reloading = false), Promise.reject(e)));
             if (own) reloadSoon();
             return ok(t, `${t.id} -> ${t.state}${t.rework ? " (rework for the builder)" : ""}. Your claim is released; you are done with ${t.id}.`);
           }
