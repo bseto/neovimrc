@@ -561,4 +561,9 @@ test("ask and answer CLI: the question reaches the planner, the answer reaches t
   const r = await run(["answer", "F-2", "--text", "a.ts"], { threadId: "pl" });
   assert.equal(r.exitCode, 0, r.stderr);
   assert.match(to("w"), /Planner answer on F-2: a.ts/);
+  const card = ["--kind", "decide", "--question", "Push to main?", "--why", "Outward-facing.", "--where", "Code done.", "--option", "Go on | Keep building. | Build", "--headline", "To do: decide on push"];
+  assert.match((await run(["needs", "F-2", ...card], { threadId: "x" })).stderr ?? "", /only the thread that holds the claim/);
+  const e = await run(["needs", "F-2", ...card], { threadId: "pl" });
+  assert.equal(e.exitCode, 0, e.stderr);
+  assert.match((await run(["answer", "F-2", "--text", "yes"], { threadId: "pl" })).stderr ?? "", /Needs human/);
 });

@@ -14,7 +14,7 @@ own kv, skills and memory tags.
 - `server.ts`: kv store, `bb factory` CLI, RPC for the page, the heartbeat
   listener and the stall-ladder service.
 - `app.tsx`: the Factory page in the sidebar. Board tab and Floor tab.
-- `skills/factory-foreman`, `skills/factory-worker`: agent instructions.
+- `skills/factory-foreman`, `skills/factory-worker`, `skills/factory-planner`: agent instructions.
 
 ## Model
 

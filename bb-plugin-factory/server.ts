@@ -444,7 +444,7 @@ export default async function plugin(bb: BbPluginApi) {
     if (t === undefined) throw new Error(`No ticket ${id}.`);
     if (t.plannerThreadId) return t.plannerThreadId;
     const prompt = [
-      `You are the factory planner for Plan ticket ${t.id}. Follow the factory-worker skill, Plan station.`,
+      `You are the factory planner for Plan ticket ${t.id}. Follow the factory-planner skill.`,
       "You hold no claim and no pool slot. Do not write code.",
       `${t.jira ? `Read Jira ${t.jira} (use any Jira tool you have; if you have none, raise a stuck card)` : "There is no Jira key: read the ticket body"}. Split it into items and run "bb factory propose ${t.id} --item <json>..." once.`,
       "After approval, stay. The plugin archives you when all items are Done or Dropped.",
@@ -1086,8 +1086,12 @@ export default async function plugin(bb: BbPluginApi) {
               return { label, effect, to: to as State, ...(action ? { action: action as Action } : {}) };
             });
             const steps = f.all("step");
-            const t = await store.ticket(id, (t) => {
-              workerNeeds(t, ctx.threadId, { kind: f.one("kind") as Reason, ask: f.one("question"), why: f.one("why"), where: f.one("where"), options, ...(steps.length ? { steps } : {}) }, now);
+            const t = await store.write((b) => {
+              const t = findTicket(b, id);
+              const n = { kind: f.one("kind") as Reason, ask: f.one("question"), why: f.one("why"), where: f.one("where"), options, ...(steps.length ? { steps } : {}) };
+              // The item's planner escalates a worker question; it holds no claim on the item.
+              if (ctx.threadId !== undefined && planOf(b, t.id)?.plannerThreadId === ctx.threadId) raiseNeeds(t, n, now);
+              else workerNeeds(t, ctx.threadId, n, now);
               t.summary = summary;
               return structuredClone(t);
             });

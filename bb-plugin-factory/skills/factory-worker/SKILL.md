@@ -26,8 +26,9 @@ message is your whole context. Do not look for other threads.
   once. Still idle 5 minutes later: it parks the ticket and archives your thread.
 - Never edit plugin storage. Only the human answers cards, archives tickets and marks outputs
   final, on the Factory board.
-- Never use `ask-chief-of-staff` or `bb chief-of-staff ask`. Your questions go
-  to the human as a Needs human card (`bb factory needs`), never to another thread.
+- Never use `ask-chief-of-staff` or `bb chief-of-staff ask`. If the ticket came
+  from a Plan ticket, ask its planner (`bb factory ask`). Else raise a Needs human
+  card (`bb factory needs`). Never message another thread.
 
 ## Human summary
 
@@ -121,9 +122,21 @@ You did not build this. Do not trust the handoff note. Check it.
 7. If not: `bb factory reject <id> --note "<what fails and how to reproduce>"`.
    The builder gets the ticket back as rework.
 
+## When you have a question
+
+If the ticket came from a Plan ticket, it has a planner. Ask the planner first:
+
+```
+bb factory ask F-3 --question "Should the parser accept tabs?" --why "The spec shows only spaces."
+```
+
+End your turn. The answer arrives as a message. The planner may instead raise
+a Needs human card; then the human's answer arrives. If `ask` says the ticket
+has no planner, use `bb factory needs` (below).
+
 ## When you need the human
 
-If the ticket is unclear, or you need an action outside your station, stop
+If the ticket has no planner and is unclear, or you need an action outside your station, stop
 and raise a card. Most cards are plain questions. Every card has four parts.
 The plugin refuses a card with a missing part.
 
