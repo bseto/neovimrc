@@ -5,6 +5,7 @@ import { definePluginApp, useBbNavigate, useRealtime, useRpc } from "@get-bb/plu
 import type { FactoryState, Output, rpcContract, Ticket } from "./server";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
+import { Input } from "@/components/ui/input";
 import { cn } from "@/lib/utils";
 
 const COLUMNS = ["Ready", "Build", "Verify", "Needs human", "Shipping", "Done"] as const;
@@ -128,11 +129,34 @@ function headline(t: Ticket, s: FactoryState): string {
   return `${t.state}: ${t.title}`;
 }
 
+type Fields = { title: string; body: string; repo: string; jira: string };
+
+/** Edits an unclaimed ticket; the server refuses if a worker claimed it meanwhile. */
+function EditForm({ t, act, done }: { t: Ticket; act: Actions; done: () => void }) {
+  const [f, setF] = useState<Fields>({ title: t.title, body: t.body, repo: t.repo, jira: t.jira ?? "" });
+  const field = (k: keyof Fields) => ({ value: f[k], onChange: (e: { target: { value: string } }) => setF({ ...f, [k]: e.target.value }) });
+  return (
+    <form className="flex flex-col gap-1.5" onSubmit={(e) => { e.preventDefault(); act.edit(t.id, f).then(done, () => {}); }}>
+      <div className="cos-sec">Edit ticket</div>
+      <Input aria-label="Title" placeholder="Title" required {...field("title")} />
+      <textarea aria-label="Body" placeholder="Body" rows={4} className="w-full rounded-md border border-input bg-transparent px-2 py-1 text-xs" {...field("body")} />
+      <Input aria-label="Repo" placeholder="/absolute/path/to/repo" required {...field("repo")} />
+      <Input aria-label="Jira key" placeholder="Jira key (optional)" {...field("jira")} />
+      <div className="flex gap-1.5">
+        <Button type="submit" size="sm" variant="secondary" className="flex-1">Save</Button>
+        <Button type="button" size="sm" variant="ghost" onClick={done}>Cancel</Button>
+      </div>
+    </form>
+  );
+}
+
 function TicketCard({ t, s, now, act }: { t: Ticket; s: FactoryState; now: number; act: Actions }) {
   const navigate = useBbNavigate();
   const [open, setOpen] = useState(t.state === "Needs human");
   const [showEvidence, setShowEvidence] = useState(false);
   const [showHandoff, setShowHandoff] = useState(false);
+  const [editing, setEditing] = useState(false);
+  const canEdit = t.claim === null && (t.state === "Ready" || t.state === "Needs human" || (t.parked === true && t.state !== "Done" && t.state !== "Dropped"));
   const canDispatch = (t.state === "Ready" || t.state === "Verify") && t.claim === null;
   const live = t.state === "Needs human" || ((t.state === "Build" || t.state === "Verify") && t.claim !== null);
   return (
@@ -190,7 +214,13 @@ function TicketCard({ t, s, now, act }: { t: Ticket; s: FactoryState; now: numbe
               {showHandoff ? <div className="mt-1 whitespace-pre-wrap break-words text-[11px] leading-relaxed text-muted-foreground">{t.handoff}</div> : null}
             </div>
           ) : null}
+          {editing && canEdit ? <EditForm t={t} act={act} done={() => setEditing(false)} /> : null}
           <div className="flex flex-wrap gap-1.5">
+            {canEdit && !editing ? (
+              <Button size="sm" variant="ghost" className="h-auto px-1 py-0.5 text-[11px]" onClick={() => setEditing(true)}>
+                <Icon name="Pencil" className="size-3" /> Edit
+              </Button>
+            ) : null}
             {t.claim && !t.claim.threadId.startsWith("pending-") ? (
               <Button size="sm" variant="ghost" className="h-auto px-1 py-0.5 text-[11px]" onClick={() => navigate.toThread(t.claim!.threadId)}>
                 <Icon name="UserRound" className="size-3" /> Open worker
@@ -321,7 +351,7 @@ function FloorView({ s, now }: { s: FactoryState; now: number }) {
   );
 }
 
-type Actions = { dispatch: (id: string) => void; decide: (id: string, i: number) => void; mark: (id: string, i: number) => void };
+type Actions = { edit: (id: string, f: Fields) => Promise<unknown>; dispatch: (id: string) => void; decide: (id: string, i: number) => void; mark: (id: string, i: number) => void };
 
 function FactoryPage() {
   const { rpc, data, error, report, refetch } = useFactory();
@@ -329,6 +359,7 @@ function FactoryPage() {
   const [tab, setTab] = useState<"board" | "floor">("board");
   const now = Date.now();
   const act: Actions = {
+    edit: (id, f) => rpc.call("edit", { id, ...f }).then(refetch, (e) => { report(e); throw e; }),
     dispatch: (id) => void rpc.call("dispatch", { id }).then(refetch, report),
     decide: (id, index) => void rpc.call("decide", { id, index }).then(refetch, report),
     mark: (id, index) => void rpc.call("mark", { id, index }).then(refetch, report),

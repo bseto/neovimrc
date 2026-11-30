@@ -27,6 +27,9 @@ state. Put a fact on a ticket or in memory, or it is lost.
   You may draft the body from this chat. Use only what the user wrote or the
   source they named. Do not research. If the acceptance list is not clear,
   ask one question.
+- **Edit a ticket** from the user's words:
+  `bb factory edit <id> [--title ..] [--body ..] [--repo <abs path>] [--jira KEY]`.
+  It works only when no worker holds the ticket. An empty `--jira ""` clears the key.
 - **Split** a big ticket: propose the parts in max 3 lines. Add them when the user says yes.
 - **Dispatch** only when the user says so: `bb factory dispatch <id>`.
   The plugin starts Ready tickets by itself (WIP 2 in Build + Verify, one active ticket per repo, no new

@@ -31,7 +31,12 @@ export const rpcContract = defineRpcContract({
   foreman_open: { input: z.null(), output: z.object({ threadId: z.string() }) },
   foreman_clear: { input: z.null(), output: z.object({ threadId: z.string() }) },
   mark: { input: z.object({ id: z.string(), index: z.number().int().min(0) }), output: z.object({ state: z.string() }) },
+  edit: {
+    input: z.object({ id: z.string(), title: z.string().optional(), body: z.string().optional(), repo: z.string().optional(), jira: z.string().optional() }),
+    output: z.object({ state: z.string() }),
+  },
 });
+type Edit = { title?: string; body?: string; repo?: string; jira?: string };
 
 const CHANGED = "factory-changed";
 const RUN_TIMEOUT_MS = 15 * 60_000;
@@ -72,6 +77,14 @@ function flags(args: string[], names: string[]) {
   return { one: (n: string) => values[n]?.at(-1) ?? "", all: (n: string) => values[n] ?? [], rest };
 }
 
+/** The command runs in the bb server process, so a relative path would resolve against its cwd, not the caller's. */
+async function checkRepo(path: string): Promise<string> {
+  if (!isAbsolute(path)) throw new Error("--repo must be an absolute path.");
+  const repo = await realpath(path);
+  if (!(await stat(repo)).isDirectory()) throw new Error(`${repo} is not a directory.`);
+  return repo;
+}
+
 const ago = (ms: number) => (ms < 90_000 ? `${Math.round(ms / 1000)}s` : `${Math.round(ms / 60_000)}m`);
 
 function line(t: Ticket, now: number): string {
@@ -109,6 +122,7 @@ const usage = `Usage:
   bb factory list [--json]
   bb factory show <id> [--json]
   bb factory add <title> --repo <path> [--jira <KEY>] [--body <text>]
+  bb factory edit <id> [--title <text>] [--body <text>] [--repo <path>] [--jira <KEY>]  change a ticket no worker holds
   bb factory dispatch <id>                 claim the next station and start its worker thread
   bb factory run <id> -- <command...>      worker: run a command, record exit code + log as evidence
   bb factory submit <id> --note <handoff> --headline "<Done|To do|Waiting on X|Failed>: <one sentence>" [--bullet <fact>]...(max 4)
@@ -298,6 +312,21 @@ export default async function plugin(bb: BbPluginApi) {
     });
   }
 
+  /** Changes the given fields of a ticket that no worker holds; an empty jira clears it. */
+  async function editTicket(id: string, f: Edit): Promise<Ticket> {
+    if (f.title !== undefined && f.title.trim() === "") throw new Error("The title cannot be empty.");
+    const repo = f.repo === undefined ? undefined : await checkRepo(f.repo);
+    return store.ticket(id, (t) => {
+      if (t.claim) throw new Error(`Refused: ${t.id} is held by the ${t.claim.station} worker ${t.claim.threadId}. Edit it when no worker holds it.`);
+      const next = { title: f.title?.trim(), body: f.body, repo, jira: f.jira === undefined ? undefined : f.jira.trim() || null };
+      const changed = (Object.keys(next) as (keyof typeof next)[]).filter((k) => next[k] !== undefined && next[k] !== t[k]);
+      if (changed.length === 0) throw new Error(`Nothing to change on ${t.id}.`);
+      Object.assign(t, Object.fromEntries(changed.map((k) => [k, next[k]])));
+      t.log.push({ at: Date.now(), text: `edited: ${changed.join(", ")}` });
+      return structuredClone(t);
+    });
+  }
+
   async function decideAndTell(id: string, index: number) {
     let holder: string | null = null;
     const { o, t } = await store.ticket(id, (t) => {
@@ -444,6 +473,7 @@ export default async function plugin(bb: BbPluginApi) {
     foreman_open: async () => ({ threadId: await ensureForeman() }),
     foreman_clear: async (_, ctx) => (human(ctx), { threadId: await clearForeman() }),
     mark: async ({ id, index }, ctx) => (human(ctx), { state: await store.ticket(id, (t) => (markOutput(t, index, Date.now()), t.state)) }),
+    edit: async ({ id, ...f }, ctx) => (human(ctx), { state: (await editTicket(id, f)).state }),
   });
 
   // Heartbeat: any event on a claim holder's thread renews its lease (written at most every 30s).
@@ -490,6 +520,7 @@ export default async function plugin(bb: BbPluginApi) {
       { name: "list", summary: "List tickets", usage: "bb factory list [--json]" },
       { name: "show", summary: "Show one ticket with its evidence", usage: "bb factory show <id> [--json]" },
       { name: "add", summary: "Add a Ready ticket", usage: "bb factory add <title> --repo <path> [--jira <KEY>] [--body <text>]" },
+      { name: "edit", summary: "Change a ticket no worker holds", usage: "bb factory edit <id> [--title <text>] [--body <text>] [--repo <path>] [--jira <KEY>]" },
       { name: "dispatch", summary: "Claim the next station and start its worker", usage: "bb factory dispatch <id>" },
       { name: "run", summary: "Run a command and record it as evidence", usage: "bb factory run <id> -- <command...>" },
       { name: "submit", summary: "Pass the station gate", usage: `bb factory submit <id> --note <handoff> --headline "<Done|To do|Waiting on X|Failed>: <one sentence>" [--bullet <fact>]...(max 4)` },
@@ -524,10 +555,7 @@ export default async function plugin(bb: BbPluginApi) {
             const f = flags(args, ["repo", "jira", "body"]);
             const title = [id ?? "", ...f.rest].join(" ").trim();
             if (title === "" || f.one("repo") === "") break;
-            // The command runs in the bb server process, so a relative path would resolve against its cwd, not the caller's.
-            if (!isAbsolute(f.one("repo"))) throw new Error("--repo must be an absolute path.");
-            const repo = await realpath(f.one("repo"));
-            if (!(await stat(repo)).isDirectory()) throw new Error(`${repo} is not a directory.`);
+            const repo = await checkRepo(f.one("repo"));
             const projectId = ctx.projectId ?? (await bb.sdk.projects.list({ includePersonal: true })).find((p) => p.kind === "personal")?.id;
             if (projectId === undefined) throw new Error("No project for this ticket.");
             const t = await store.write((b) => {
@@ -540,6 +568,14 @@ export default async function plugin(bb: BbPluginApi) {
               return t;
             });
             return ok(t, `Added ${line(t, now)}`);
+          }
+          case "edit": {
+            if (!id) break;
+            const names = ["title", "body", "repo", "jira"] as const;
+            const f = flags(args, [...names]);
+            if (f.rest.length) break;
+            const t = await editTicket(id, Object.fromEntries(names.flatMap((n) => (f.all(n).length ? [[n, f.one(n)]] : []))));
+            return ok(t, `Edited ${line(t, now)}`);
           }
           case "dispatch": {
             if (!id) break;
