@@ -75,7 +75,9 @@ export type Board = { nextId: number; tickets: Ticket[] };
 export const OUTPUT_KINDS = ["pr", "report", "doc", "commit", "jira", "none"] as const;
 export type OutputKind = (typeof OUTPUT_KINDS)[number];
 /** What a ticket made. Status of pr and commit comes from gh and git, never from the agent. */
-export type Output = { kind: OutputKind; link: string; status: string; final: boolean; reason?: string; checks?: string; review?: string | null; at: number };
+export type Output = { kind: OutputKind; link: string; status: string; final: boolean; reason?: string; checks?: string; review?: string | null; at: number;
+  /** What the Shipping agent last flagged ("failing checks|comment count"), so one problem raises one card. */
+  seen?: string };
 /** The check command for the neovimrc repo (the factory's own code). Other repos set theirs in the "checks" setting. */
 export const DEFAULT_CHECK = "cd bb-plugin-factory && npm test && npx tsc --noEmit -p .";
 export const DEFAULT_POOL = 2; // default pool size: max active workers (plan + build + verify)

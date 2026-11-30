@@ -522,6 +522,41 @@ function AgentCard({ t, s, now, col }: { t: Ticket; s: FactoryState; now: number
   );
 }
 
+/** The one Shipping agent: read-only, outside the pool. Lists what it watches and flags only failures and new comments. */
+function ShipperCard({ s, now }: { s: FactoryState; now: number }) {
+  const watched = s.tickets.filter((t) => t.state === "Shipping" || (t.state === "Needs human" && t.needs?.from === "Shipping"));
+  const prOf = (t: Ticket) => t.outputs.find((o) => o.kind === "pr");
+  return (
+    <div className="cos-card relative flex min-w-0 flex-col gap-1.5 border border-border bg-card p-3 text-xs" style={colAccent("Shipping")}>
+      <Corners />
+      <div className="flex items-center gap-2">
+        <span className="fx-mono whitespace-nowrap text-[11px] text-muted-foreground">watcher</span>
+        <span className="fx-tag">read-only</span>
+        <span className="flex-1" />
+        <span className="fx-mono whitespace-nowrap text-[10px]" style={{ color: "var(--cos-ac)" }}>watching {ago(now - s.shipper.since)}</span>
+      </div>
+      <div className="fx-title" style={{ color: "var(--cos-ac)" }}>Shipping agent</div>
+      <div className="text-foreground">{watched.length ? `Watches ${watched.length} ticket${watched.length === 1 ? "" : "s"}. Flags CI failures and new comments only.` : "Nothing in Shipping to watch."}</div>
+      <ul className="flex flex-col gap-1">
+        {watched.map((t) => {
+          const o = prOf(t);
+          const m = o ? PR.exec(o.link) : null;
+          const bad = t.state === "Needs human" || o?.checks === "failing";
+          return (
+            <li key={t.id} className="flex min-w-0 items-center gap-1.5">
+              <span className="fx-mono shrink-0 text-[10px] text-muted-foreground">{t.id}</span>
+              <span className="min-w-0 flex-1 truncate" title={t.title}>{t.title}</span>
+              <span className="fx-tag shrink-0" style={bad ? { color: "var(--cos-c-bad)", borderColor: "var(--cos-c-bad)" } : undefined}>{bad ? "flagged" : m ? `#${m[2]}${o?.checks === "passing" ? " ✓" : ""}` : t.outputs[0]?.kind ?? "-"}</span>
+            </li>
+          );
+        })}
+      </ul>
+      <div className="fx-bar"><i style={{ width: "100%" }} /></div>
+      <div className="fx-mono text-[10px] text-muted-foreground">{chip(s.models.column.ship)} · outside pool · {s.shipper.polledAt ? `last read ${ago(now - s.shipper.polledAt)} ago` : "no read yet"}</div>
+    </div>
+  );
+}
+
 // Floor: Ready stack, one lane per station with a card per worker, Shipped stack. Pool size is human-only (the rpc checks).
 function FloorView({ s, now, rpc, report, refetch }: { s: FactoryState; now: number; rpc: Rpc; report: (e: unknown) => void; refetch: () => void }) {
   const [panel, setPanel] = useState<string | null>(null);
@@ -565,14 +600,15 @@ function FloorView({ s, now, rpc, report, refetch }: { s: FactoryState; now: num
         ) : <div className="m-auto text-muted-foreground">Nothing ready</div>)}
         <div className="grid min-w-0 flex-1 grid-cols-1 gap-3 md:grid-cols-4">
           {LANES.map((l) => {
-            const items = s.tickets.filter((t) => t.state === l.col && (l.col === "Shipping" || t.claim !== null));
+            const items = l.col === "Shipping" ? [] : s.tickets.filter((t) => t.state === l.col && t.claim !== null);
+            const agents = l.col === "Shipping" ? 1 : items.length;
             return (
               <section key={l.col} aria-label={l.label} style={colAccent(l.col)} className="fx-col relative flex min-w-0 flex-col gap-2 border border-border bg-background/60 p-2">
                 <Corners />
                 <h3 className="flex items-center gap-2 px-1" style={{ color: "var(--cos-ac)" }}>
                   <span className="inline-block h-2.5 w-2.5 shrink-0" style={{ background: "var(--cos-ac)" }} />
                   <span className="fx-title whitespace-nowrap text-base">{l.label}</span>
-                  <span className="whitespace-nowrap text-[11px] text-muted-foreground">{items.length} {l.noun}{items.length === 1 ? "" : "s"}</span>
+                  <span className="whitespace-nowrap text-[11px] text-muted-foreground">{agents} {l.noun}{agents === 1 ? "" : "s"}</span>
                   {l.stage ? (
                     <button type="button" aria-label={`${l.label} lane settings`} aria-expanded={panel === l.col} className="ml-auto p-1 text-muted-foreground hover:text-foreground" onClick={() => setPanel(panel === l.col ? null : l.col)}>
                       <Icon name="SlidersHorizontal" className="size-3.5" />
@@ -582,7 +618,7 @@ function FloorView({ s, now, rpc, report, refetch }: { s: FactoryState; now: num
                 <div className="px-1"><span className="fx-tag text-[11px] text-foreground">{l.stage ? chip(s.models.column[l.stage]) : "No model · holds slot"}</span></div>
                 {l.stage && panel === l.col ? <ColumnPanel s={s} stage={l.stage} rpc={rpc} report={report} refetch={refetch} /> : null}
                 <div className="flex flex-col gap-3 p-1">
-                  {items.length ? items.map((t) => <AgentCard key={t.id} t={t} s={s} now={now} col={l.col} />) : <span className="px-1 text-[11px] text-muted-foreground">No agents</span>}
+                  {l.col === "Shipping" ? <ShipperCard s={s} now={now} /> : items.length ? items.map((t) => <AgentCard key={t.id} t={t} s={s} now={now} col={l.col} />) : <span className="px-1 text-[11px] text-muted-foreground">No agents</span>}
                 </div>
               </section>
             );

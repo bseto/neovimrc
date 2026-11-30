@@ -12,6 +12,7 @@ import {
   KINDS, serialStore, settle, STATES, stallStep, stationFor, submit, waitsOn,
   type Action, type Board, type Evidence, type Kind, type Option, type Output, type Reason, type State, type Ticket,
 } from "./lib/factory.ts";
+import { assertReadOnlyGh, readPr, watchPr, type PrRead } from "./lib/shipping.ts";
 import { applySetting, chip, DEFAULT_MODELS, repoTagOf, resolve, STAGES, type ModelSettings, type Stage } from "./lib/models.ts";
 
 export type { Board, Evidence, ModelSettings, Output, Ticket };
@@ -23,6 +24,8 @@ export type FactoryState = {
   waits: Record<string, "Byron" | "others">;
   limits: { pool: number; active: number; needs: number };
   models: ModelSettings;
+  /** The Shipping agent: one read-only watcher, outside the pool. `since` is when it started; `polledAt` its last gh read. */
+  shipper: { since: number; polledAt: number | null };
 };
 
 export const rpcContract = defineRpcContract({
@@ -61,6 +64,7 @@ const MAX_LOG = 4 * 1024 * 1024;
 const PR_TTL = 10 * 60_000;
 const FAIL_BACKOFF = 5 * 60_000;
 const FOREMAN_MODEL = "claude-sonnet-5-5";
+const SHIPPER_SINCE = Date.now();
 const HANDOFF_MS = 2 * 60_000;
 const NOTE_LINES = 10;
 // The bundle runs from dist/; the plugin folder is its parent.
@@ -522,12 +526,13 @@ export default async function plugin(bb: BbPluginApi) {
   });
 
   /** PR state from gh (copied from chief-of-staff v1 ghPr). */
-  async function ghPr(url: string): Promise<Partial<Output>> {
-    const r = await capture(["gh", "pr", "view", url, "--json", "state,isDraft,reviewDecision,statusCheckRollup"], homedir());
+  const ghRead = (argv: string[]) => (assertReadOnlyGh(argv), capture(argv, homedir()));
+  async function ghPr(url: string): Promise<Partial<Output> & { read: PrRead }> {
+    const r = await ghRead(["gh", "pr", "view", url, "--json", "state,isDraft,reviewDecision,statusCheckRollup,comments,reviews"]);
     if (r.exitCode !== 0) throw new Error(r.out);
     const check = z.object({ conclusion: z.string().nullish(), status: z.string().nullish(), state: z.string().nullish() });
     const pr = z
-      .object({ state: z.string(), isDraft: z.boolean(), reviewDecision: z.string().nullish(), statusCheckRollup: z.array(check).nullish() })
+      .object({ state: z.string(), isDraft: z.boolean(), reviewDecision: z.string().nullish(), statusCheckRollup: z.array(check.extend({ name: z.string().nullish(), context: z.string().nullish() })).nullish(), comments: z.array(z.any()).nullish(), reviews: z.array(z.any()).nullish() })
       .parse(JSON.parse(r.out.slice(r.out.indexOf("{"))));
     const results = (pr.statusCheckRollup ?? []).map((c) => (c.conclusion || c.state || c.status || "").toUpperCase());
     const checks = results.length === 0
@@ -536,7 +541,7 @@ export default async function plugin(bb: BbPluginApi) {
         ? "failing"
         : results.every((x) => ["SUCCESS", "NEUTRAL", "SKIPPED"].includes(x)) ? "passing" : "pending";
     const status = pr.state === "MERGED" ? "merged" : pr.state === "CLOSED" ? "closed" : pr.isDraft ? "draft" : "open";
-    return { status, checks, review: pr.reviewDecision ? pr.reviewDecision.toLowerCase() : null };
+    return { status, checks, review: pr.reviewDecision ? pr.reviewDecision.toLowerCase() : null, read: readPr(pr as Parameters<typeof readPr>[0]) };
   }
 
   async function commitStatus(repo: string, sha: string): Promise<Partial<Output> | null> {
@@ -549,6 +554,7 @@ export default async function plugin(bb: BbPluginApi) {
 
   /** Reads pr and commit status from gh and git (each output at most every 10 min unless `only` names its ticket). */
   const checkedAt = new Map<string, number>();
+  let shipperPolledAt: number | null = null;
   async function refreshOutputs(only?: string) {
     for (const t of (await store.read()).tickets) {
       if (t.state === "Done" || t.state === "Archived" || t.state === "Dropped" || (only !== undefined && t.id !== only)) continue;
@@ -558,13 +564,15 @@ export default async function plugin(bb: BbPluginApi) {
         if (only === undefined && Date.now() - (checkedAt.get(key) ?? 0) < PR_TTL) continue;
         checkedAt.set(key, Date.now());
         const s = await (o.kind === "pr" ? ghPr(o.link) : commitStatus(t.repo, o.link)).catch((e) => (bb.log.warn(`output ${key}: ${e}`), null));
-        if (s === null || (s.status === o.status && s.checks === o.checks && s.review === o.review)) continue;
+        if (s === null) continue;
+        if (t.state === "Shipping") shipperPolledAt = Date.now();
+        const { read, ...fields } = s as Partial<Output> & { read?: PrRead };
         await store.ticket(t.id, (x) => {
           const y = x.outputs[i];
           if (y === undefined || y.final) return;
-          Object.assign(y, s);
+          Object.assign(y, fields);
           y.final = isFinal(y);
-          settle(x, Date.now());
+          if (!settle(x, Date.now()) && read) watchPr(x, y, read, Date.now()); // the Shipping agent: flags only, never changes the PR
         });
       }
     }
@@ -579,7 +587,7 @@ export default async function plugin(bb: BbPluginApi) {
       if (th) threads[threadId] = { status: th.archivedAt ? "archived" : th.status, title: th.title };
     }));
     const waits = Object.fromEntries(board.tickets.flatMap((t) => { const w = t.state === "Shipping" ? waitsOn(t) : null; return w ? [[t.id, w]] : []; }));
-    return { tickets: board.tickets, foremanThreadId: await getForeman(), leaseMs, threads, waits, limits: { pool, active: activeCount(board), needs: NEEDS_LIMIT }, models };
+    return { tickets: board.tickets, foremanThreadId: await getForeman(), leaseMs, threads, waits, limits: { pool, active: activeCount(board), needs: NEEDS_LIMIT }, models, shipper: { since: SHIPPER_SINCE, polledAt: shipperPolledAt } };
   }
 
   {
