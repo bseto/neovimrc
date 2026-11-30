@@ -22,6 +22,8 @@ export type Evidence = {
   logHash: string;
   tail: string;
   at: number;
+  /** True when the command is the repo's fixed check, run in the repo root. Only that passes a code ticket's gate. */
+  check?: boolean;
 };
 export type Claim = { station: Station; threadId: string; since: number; heartbeatAt: number; nudgedAt: number | null };
 /** Things the factory may do itself when the human clicks an option. Nothing else runs. */
@@ -67,6 +69,8 @@ export const OUTPUT_KINDS = ["pr", "report", "doc", "commit", "jira", "none"] as
 export type OutputKind = (typeof OUTPUT_KINDS)[number];
 /** What a ticket made. Status of pr and commit comes from gh and git, never from the agent. */
 export type Output = { kind: OutputKind; link: string; status: string; final: boolean; reason?: string; checks?: string; review?: string | null; at: number };
+/** The check command for the neovimrc repo (the factory's own code). Other repos set theirs in the "checks" setting. */
+export const DEFAULT_CHECK = "cd bb-plugin-factory && npm test && npx tsc --noEmit -p .";
 export const DEFAULT_POOL = 2; // default pool size: max active workers (plan + build + verify)
 /** Where report and doc outputs live: bb-plugin-factory/<project>/docs/<id>-<name>.md; <project> is the folder name of the ticket's repo. */
 export const docsProject = (repo: string) => basename(repo);
@@ -128,14 +132,22 @@ export function heartbeat(t: Ticket, threadId: string, now: number): boolean {
 }
 
 /** A passing run that this thread captured during its current claim. */
-const passed = (t: Ticket, c: Claim) =>
-  t.evidence.some((e) => e.threadId === c.threadId && e.station === c.station && e.exitCode === 0 && e.at >= c.since);
+/** Commands that hide a failure or run only part of the tests. The gate refuses them as evidence. */
+export const MASKED = /(^|[;&|(]\s*)!\s|\|\|\s*(true|:)(\s|$|;)|--test-name-pattern|--test-only|\s-t\s|--grep\b|\.only\b/;
+
+/** The newest run from this thread and station counts, nothing older. A code ticket needs it to be the repo's fixed check. */
+const latest = (t: Ticket, c: Claim) => t.evidence.filter((e) => e.threadId === c.threadId && e.station === c.station && e.at >= c.since).at(-1);
+const passed = (t: Ticket, c: Claim) => {
+  const e = latest(t, c);
+  return e?.exitCode === 0 && (!isCode(t) || e.check === true);
+};
+export const isCode = (t: { kind?: Kind }) => (t.kind ?? "code") === "code";
 
 /** The gates: Build needs this thread's passing test run; Done needs a passing run by a thread that is not the builder. */
 export function submit(t: Ticket, threadId: string | undefined, handoff: string, now: number): State {
   const c = holder(t, threadId);
   if (c.station === "plan") throw new Error(`${t.id}: a plan worker ends with "bb factory propose ${t.id} --item <json>...", not submit.`);
-  if (!passed(t, c)) throw new Error(`${t.id}: no passing evidence from this thread. Run the tests in your own shell, then run "bb factory evidence ${t.id} --cmd \"<command>\"".`);
+  if (!passed(t, c)) throw new Error(`${t.id}: no passing evidence from this thread (the newest run counts; a code ticket needs the repo check). Run the check in your own shell, then run "bb factory evidence ${t.id} --cmd \"<command>\"".`);
   if (c.station === "build") {
     if (handoff.trim() === "") throw new Error(`${t.id}: add a handoff note with --note.`);
     t.state = "Verify";
@@ -144,6 +156,8 @@ export function submit(t: Ticket, threadId: string | undefined, handoff: string,
   } else {
     if (c.threadId === t.builderThreadId) throw new Error(`${t.id}: the builder thread cannot verify its own work.`);
     if (t.outputs.length === 0) throw new Error(`${t.id}: record at least one output first: "bb factory output ${t.id} <pr|report|doc|commit|jira|none> <link>" (none needs --reason).`);
+    if (isCode(t) && !t.outputs.some((o) => o.kind === "commit" || o.kind === "pr")) throw new Error(`${t.id}: a code ticket needs a commit or pr output to leave Verify.`);
+    if (isCode(t) && latest(t, c)?.sha?.endsWith("+dirty")) throw new Error(`${t.id}: the check ran on a dirty tree. Commit the work, then run the check again on the clean commit.`);
     t.state = t.kind === "research" || t.outputs.every((o) => o.final) ? "Done" : "Shipping"; // research skips Shipping
   }
   if (handoff.trim() !== "") t.handoff = handoff.trim();
@@ -318,7 +332,6 @@ export function nextDispatches(b: Board, pool = DEFAULT_POOL): string[] {
   const full = b.tickets.filter((t) => t.state === "Needs human").length >= NEEDS_LIMIT;
   const room = Math.max(0, pool - active);
   // One active code ticket per repo: workers share the repo's working tree. Other kinds do not lock it.
-  const isCode = (t: Ticket) => (t.kind ?? "code") === "code";
   const used = new Set(b.tickets.filter((t) => isCode(t) && (t.state === "Build" || t.state === "Verify" || (t.state === "Needs human" && t.claim !== null))).map((t) => t.repo));
   const mid = free.filter((t) => (t.state === "Verify" || t.state === "Plan") && !held(t)).slice(0, room);
   const ready = free
@@ -331,6 +344,8 @@ export function nextDispatches(b: Board, pool = DEFAULT_POOL): string[] {
 
 /** Human-only `bb factory` commands. Any thread can unset BB_THREAD_ID, so the CLI never counts as the human. */
 export const HUMAN_ONLY: Record<string, string> = {
+  archive: "Refused: archive on the Factory board.",
+  unarchive: "Refused: move back to Done on the Factory board.",
   decide: "Refused: answer on the Factory board.",
   mark: "Refused: mark outputs on the Factory board.",
 };

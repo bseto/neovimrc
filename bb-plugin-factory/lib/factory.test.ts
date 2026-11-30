@@ -4,14 +4,14 @@ import { mkdtemp, mkdir, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { artifactHref, stampAt } from "./stamp.ts";
-import { addOutput, addPlanTickets, applyStall, proposePlan, claim, decide, DROP, insideRoot, makeSummary, markOutput, nextDispatches, raiseNeeds, reject, serialStore, setArchived, settle, stallStep, submit, waitsOn, type Board, type Ticket } from "./factory.ts";
+import { addOutput, addPlanTickets, HUMAN_ONLY, MASKED, applyStall, proposePlan, claim, decide, DROP, insideRoot, makeSummary, markOutput, nextDispatches, raiseNeeds, reject, serialStore, setArchived, settle, stallStep, submit, waitsOn, type Board, type Ticket } from "./factory.ts";
 
 const ticket = (): Ticket => ({
   id: "F-1", title: "t", body: "", jira: null, repo: "/r", projectId: "p", state: "Ready", claim: null,
   builderThreadId: null, rework: false, attempts: 0, handoff: "", summary: null, evidence: [], needs: null, outputs: [], log: [],
 });
 const run = (t: Ticket, threadId: string, exitCode: number, at: number) =>
-  t.evidence.push({ id: `e${t.evidence.length + 1}`, threadId, station: t.claim!.station, command: "npm test", exitCode, sha: null, logPath: "", logHash: "", tail: "", at });
+  t.evidence.push({ id: `e${t.evidence.length + 1}`, threadId, station: t.claim!.station, command: "npm test", exitCode, sha: null, logPath: "", logHash: "", tail: "", at, check: true });
 
 test("leaving Build needs this thread's passing run and a handoff note", () => {
   const t = ticket();
@@ -39,7 +39,31 @@ test("Done needs a passing run from a thread that is not the builder", () => {
   run(t, "v", 0, 6);
   assert.throws(() => submit(t, "v", "", 7), /at least one output/);
   addOutput(t, "v", "none", "", "no change needed", 7);
-  assert.equal(submit(t, "v", "", 7), "Done");
+  assert.throws(() => submit(t, "v", "", 7), /commit or pr output/); // a code ticket must show its commit
+  addOutput(t, "v", "commit", "abc123", "", 7);
+  t.evidence.at(-1)!.sha = "abc123+dirty";
+  assert.throws(() => submit(t, "v", "", 7), /dirty tree/);
+  t.evidence.at(-1)!.sha = "abc123";
+  assert.equal(submit(t, "v", "", 7), "Shipping"); // the commit is non-final until the plugin sees it land
+});
+
+test("gate: the newest run counts; a code ticket needs the repo check; research does not", () => {
+  const t = ticket();
+  claim(t, "b", 1);
+  run(t, "b", 0, 2);
+  run(t, "b", 1, 3); // a later failure cancels the earlier pass
+  assert.throws(() => submit(t, "b", "n", 4), /no passing evidence/);
+  run(t, "b", 0, 4);
+  t.evidence.at(-1)!.check = false; // exit 0, but not the repo check
+  assert.throws(() => submit(t, "b", "n", 5), /no passing evidence/);
+  t.kind = "research";
+  assert.equal(submit(t, "b", "n", 5), "Verify");
+});
+
+test("archive, unarchive, decide and mark are human-only on the CLI", () => {
+  for (const c of ["archive", "unarchive", "decide", "mark"]) assert.match(HUMAN_ONLY[c], /Factory board/);
+  assert.ok(MASKED.test("! npm test") && MASKED.test("npm test || true") && MASKED.test("node --test --test-name-pattern=x"));
+  assert.ok(!MASKED.test("cd bb-plugin-factory && npm test && npx tsc --noEmit -p ."));
 });
 
 /** A ticket in Verify, claimed by verifier "v" with a passing run. */

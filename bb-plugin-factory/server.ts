@@ -8,7 +8,7 @@ import { basename, dirname, isAbsolute, join } from "node:path";
 import { defineRpcContract, type BbPluginApi, type ExperimentalPluginRpcHandlerContext } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import {
-  ACTIONS, activeCount, addOutput, addPlanTickets, docsProject, applyStall, claim, decide, held, heartbeat, HUMAN_ONLY, insideRoot, isFinal, makeSummary, markOutput, DEFAULT_POOL, NEEDS_LIMIT, nextDispatches, OUTPUT_KINDS, proposePlan, raiseNeeds, REASONS, reject, setArchived,
+  ACTIONS, activeCount, DEFAULT_CHECK, isCode, MASKED, addOutput, addPlanTickets, docsProject, applyStall, claim, decide, held, heartbeat, HUMAN_ONLY, insideRoot, isFinal, makeSummary, markOutput, DEFAULT_POOL, NEEDS_LIMIT, nextDispatches, OUTPUT_KINDS, proposePlan, raiseNeeds, REASONS, reject, setArchived,
   KINDS, serialStore, settle, STATES, stallStep, stationFor, submit, waitsOn,
   type Action, type Board, type Evidence, type Kind, type Option, type Output, type Reason, type State, type Ticket,
 } from "./lib/factory.ts";
@@ -166,8 +166,23 @@ Verify starts after Build. Non-final outputs wait in Shipping (research tickets 
 export default async function plugin(bb: BbPluginApi) {
   const settings = bb.settings.define({
     leaseMinutes: { type: "number", label: "Lease minutes (quiet this long: nudge; twice this: requeue)", default: 20 },
+    checks: {
+      type: "string",
+      label: "Check command per repo (JSON: absolute repo path -> command)",
+      description: "A code ticket passes Build and Verify only with this exact command, run in the repo root. Only a human changes it.",
+      experimental_multiline: true,
+      default: JSON.stringify({ [join(homedir(), "neovimrc")]: DEFAULT_CHECK }, null, 2),
+    },
   });
   const leaseMs = Math.max(1, (await settings.get()).leaseMinutes) * 60_000;
+  /** The repo's fixed check command, or null when the human has not set one. */
+  const checkFor = async (repo: string): Promise<string | null> => {
+    try {
+      return (JSON.parse((await settings.get()).checks) as Record<string, string>)[repo] ?? null;
+    } catch {
+      throw new Error('The "checks" setting is not valid JSON. Ask the human to fix it in the factory settings.');
+    }
+  };
 
   let pool = (await bb.storage.kv.get<number>("poolSize")) ?? DEFAULT_POOL;
   const setPool = async (n: number) => {
@@ -320,6 +335,10 @@ export default async function plugin(bb: BbPluginApi) {
     const t = (await store.read()).tickets.find((x) => x.id === id.toUpperCase());
     if (t === undefined) throw new Error(`No ticket ${id}.`);
     if (threadId === undefined || t.claim?.threadId !== threadId) throw new Error(`${t.id}: only the claim holder (${t.claim?.threadId ?? "none"}) can record evidence.`);
+    if (MASKED.test(cmd)) throw new Error(`Refused: \`${cmd}\` hides failures or runs only part of the tests (!, || true, test filters).`);
+    const check = await checkFor(t.repo);
+    if (isCode(t) && check === null) throw new Error(`${t.id}: no check command is set for ${t.repo}. Ask the human to add one in the factory "checks" setting.`);
+    if (isCode(t) && cmd.trim() !== check) throw new Error(`Refused: a code ticket records only the repo check, run in ${t.repo}: \`${check}\``);
     // shortcut: scans the newest 100 completed items (the host maximum); a matching call older than that is not found, so run it again.
     const rows = await bb.sdk.threads.events.list({ threadId, types: ["item/completed"], order: "desc", limit: "100" });
     const call = rows
@@ -327,6 +346,8 @@ export default async function plugin(bb: BbPluginApi) {
       .find((i) => i?.type === "commandExecution" && i.command.trim() === cmd.trim() && i.exitCode !== undefined && i.status !== "pending");
     if (call?.type !== "commandExecution" || call.exitCode === undefined) throw new Error(`${t.id}: no finished tool call with command \`${cmd}\` in your thread. Run it first with the exact same command text.`);
     const exitCode = call.exitCode;
+    const inRoot = !call.cwd || (await realpath(call.cwd).catch(() => call.cwd)) === t.repo;
+    if (isCode(t) && !inRoot) throw new Error(`Refused: run the check in the repo root ${t.repo}, not ${call.cwd}.`);
     const out = call.aggregatedOutput ?? "";
     const station = t.claim.station;
     const sha = await capture(["git", "rev-parse", "HEAD"], call.cwd || t.repo).then((r) => (r.exitCode === 0 ? r.out.trim() : null));
@@ -347,6 +368,7 @@ export default async function plugin(bb: BbPluginApi) {
         logHash: createHash("sha256").update(out).digest("hex"),
         tail: out.slice(-1500),
         at: Date.now(),
+        check: check !== null && cmd.trim() === check && inRoot,
       };
       await writeFile(e.logPath, out);
       x.evidence.push(e);
@@ -620,8 +642,8 @@ export default async function plugin(bb: BbPluginApi) {
       { name: "output", summary: "Record what the ticket made", usage: `bb factory output <id> <${OUTPUT_KINDS.join("|")}> [<link>] [--reason <text>]` },
       { name: "plan", summary: "Add a Plan ticket for a Jira key", usage: "bb factory plan <JIRA-KEY> --repo <path> [--body <text>]" },
       { name: "propose", summary: "Plan worker: propose the breakdown", usage: "bb factory propose <id> --item <json>..." },
-      { name: "archive", summary: "Hide a Done ticket (Archived)", usage: "bb factory archive <id>" },
-      { name: "unarchive", summary: "Move an Archived ticket back to Done", usage: "bb factory unarchive <id>" },
+      { name: "archive", summary: "Human only: archive on the Factory board", usage: "bb factory archive <id>" },
+      { name: "unarchive", summary: "Human only: move back to Done on the Factory board", usage: "bb factory unarchive <id>" },
       { name: "pool", summary: "Show or set the pool size (max active workers)", usage: "bb factory pool [<n>]" },
       { name: "foreman", summary: "Show the Foreman", usage: "bb factory foreman" },
       { name: "note", summary: "Show or set the Foreman's handoff note", usage: `bb factory note [--set "<text>"]` },
@@ -750,13 +772,9 @@ export default async function plugin(bb: BbPluginApi) {
           }
           case "decide":
           case "mark":
-            return { exitCode: 1, stderr: HUMAN_ONLY[command] };
           case "archive":
-          case "unarchive": {
-            if (!id) break;
-            const state = await store.ticket(id, (t) => setArchived(t, command === "archive", now));
-            return ok({ id: id.toUpperCase(), state }, `${id.toUpperCase()} is now ${state}.`);
-          }
+          case "unarchive":
+            return { exitCode: 1, stderr: HUMAN_ONLY[command] };
           case "pool": {
             if (id) await setPool(Number(id));
             return ok({ pool }, `Pool size ${pool}: at most ${pool} active workers; extra Ready tickets wait.`);

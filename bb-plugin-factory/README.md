@@ -25,12 +25,20 @@ own kv, skills and memory tags.
   up to the pool size (max active workers; default 2; `bb factory pool <n>` or the board) and one active ticket per repo, none while 5 Needs human cards wait.
 - Lease: thread activity is the heartbeat. Quiet for one lease: nudge. Two
   leases: requeue and stop the thread. Third stall: Needs human (`stuck`).
-- `run <id> -- <cmd>` runs the command (no shell) in the repo. It records the
-  exit code, git SHA, log SHA-256 and log file (in the worker's thread
-  storage) as evidence.
-- Gates: leaving Build needs a passing run by the builder and a handoff note.
-  Leaving Verify needs a passing run by a thread that is not the builder and
-  at least one output (`none` needs a reason).
+- `evidence <id> --cmd "<cmd>"` records a finished tool call from the
+  worker's own thread: exit code, git SHA (`+dirty` when the tree has changes),
+  log SHA-256 and log file. It refuses masked or filtered commands (`!`,
+  `|| true`, test filters).
+- Check command: the `checks` setting maps a repo path to one command. A code
+  ticket records only that command, run in the repo root. Default for
+  `~/neovimrc`: `cd bb-plugin-factory && npm test && npx tsc --noEmit -p .`.
+- Gates: the newest run from the station's thread counts. Leaving Build needs
+  a passing check by the builder and a handoff note. Leaving Verify needs a
+  passing check by a thread that is not the builder and at least one output
+  (`none` needs a reason). A code ticket also needs a `commit` or `pr` output
+  and a check on a clean tree (no `+dirty`).
+- A claimed code ticket in Needs human keeps its repo lock and its pool slot.
+- Human-only (board, not CLI): answer cards, mark outputs, archive and unarchive.
 - Outputs (`bb factory output`): pr, report, doc, commit, jira, none. PR status
   comes from `gh`, commit status from `git` (every 10 min). Non-final outputs
   wait in Shipping. Shipping goes to Done when all are final. A StackAdapt/infra

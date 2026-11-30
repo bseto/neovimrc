@@ -12,9 +12,19 @@ message is your whole context. Do not look for other threads.
 
 - Only `bb factory` commands move the ticket. Text you write does not count.
 - Evidence counts only when `bb factory evidence` found the tool call in your own thread.
+- The newest run counts. A later failure cancels an earlier pass.
+- A code ticket passes only with the repo's fixed check command, run in the
+  repo root (the ticket's repo path). The `bb factory evidence` error names it.
+  For `~/neovimrc` it is:
+  `cd bb-plugin-factory && npm test && npx tsc --noEmit -p .`
+- Never mask or narrow a check: no `!`, no `|| true`, no `|| :`, no test
+  filters (`--test-name-pattern`, `--test-only`, `-t`, `--grep`, `.only`).
+  The plugin refuses them.
+- If any check in the repo fails, the ticket fails, even if the failure is
+  "not yours". Fix it, or raise a card. Never submit past a red check.
 - Your activity renews your lease. If you go quiet, the factory nudges you,
   then requeues the ticket and stops your thread.
-- Never edit plugin storage. Only the human answers cards and marks outputs
+- Never edit plugin storage. Only the human answers cards, archives tickets and marks outputs
   final, on the Factory board.
 - Never use `ask-chief-of-staff` or `bb chief-of-staff ask`. Your questions go
   to the human as a Needs human card (`bb factory needs`), never to another thread.
@@ -48,7 +58,7 @@ bb factory submit F-5 --note "<handoff for the verifier>" \
 
 1. Read the ticket. Read the Jira issue with any Jira tool you have.
    If you have none, raise a `stuck` card (`bb factory needs`). Do not guess the issue.
-2. Split the issue into items. Each item has a title, a kind (`code`, `infra`, `doc`, `research`),
+2. Split the issue into items. Each item has a title, a kind (`code`, `research`, `review`, `plan`, `doc`),
    an absolute repo path and acceptance (how to check it is done).
 3. Propose all items once:
    `bb factory propose <id> --item '{"title":"..","kind":"code","repo":"/abs/path","acceptance":".."}' --item '...'`
@@ -59,11 +69,14 @@ bb factory submit F-5 --note "<handoff for the verifier>" \
 
 1. Read the ticket: `bb factory show <id>`. Follow the handoff note.
 2. Write the code and the tests in the repo path of the ticket.
-3. Run the tests in your own shell (for example `npm test`). Then record that call:
-   `bb factory evidence <id> --cmd "<exact command text>"`.
-   The plugin refuses if your thread has no finished call with that exact text.
-4. Fix the failures and run again until the exit code is 0.
-5. Record each output (what the ticket made):
+3. Commit only this ticket's files (`git add <files>`, `git commit`). Do not
+   push. A code ticket needs a `commit` (or `pr`) output to leave Verify.
+4. Run the repo check in your own shell, from the repo root, with the exact
+   text. Then record that call:
+   `bb factory evidence <id> --cmd "<exact check command>"`.
+   The plugin refuses any other command for a code ticket.
+5. Fix the failures, commit again, and run the check again until the exit code is 0.
+6. Record each output (what the ticket made):
    `bb factory output <id> <kind> <link>`. Kinds: `pr` (the PR URL), `commit`
    (the SHA), `report` or `doc` (a file at
    `bb-plugin-factory/<project>/docs/<id>-<human-readable-name>.md`, for example
@@ -71,26 +84,36 @@ bb factory submit F-5 --note "<handoff for the verifier>" \
    folder name of the ticket's repo (repo `~/neovimrc` gives `neovimrc`); write the file there first; the plugin refuses other paths), `jira` (the key of a drafted
    comment), or `none --reason "<why no change>"`. The plugin reads PR and
    commit status from gh and git. Do not push or merge unless the ticket says so.
-6. Submit with a handoff note for the verifier: what changed, which files,
-   how to check it. Start with one line (max 100 chars).
+   For a code ticket, record `bb factory output <id> commit <sha>`.
+7. Submit with a handoff note for the verifier: what changed, which files,
+   the commit SHA, how to check it. Start with one line (max 100 chars).
    `bb factory submit <id> --note "<handoff>" --headline "Done: <result>" --bullet ...`
-7. Stop. The plugin starts the verifier, a different thread.
+8. Stop. The plugin starts the verifier, a different thread.
 
 ## Verify station
 
 You did not build this. Do not trust the handoff note. Check it.
 
-1. Read the ticket and the diff (`git diff`, `git log -p -1`).
-2. Check each acceptance item in the ticket body against the code.
-3. Run the checks yourself in your shell. Then record each one:
-   `bb factory evidence <id> --cmd "<exact command text>"`.
+1. Read the ticket and the commit: `git show <sha>` (the `commit` output).
+   Do not read `git diff`: the tree can hold other work. If there is no
+   commit for a code ticket, reject.
+2. Check each acceptance item in the ticket body against the commit.
+3. Make sure the tree is clean (`git status --porcelain` is empty), then run
+   the repo check in your shell from the repo root, with the exact text.
+   Record it: `bb factory evidence <id> --cmd "<exact check command>"`.
+   The plugin refuses evidence from a dirty tree at submit.
+   If any check fails, reject, even if the failure looks unrelated.
    Add your own check for an edge case when the tests miss one.
-4. Check that the outputs match the work (`bb factory show <id>`). If the
+4. UI tickets (any change to `app.tsx` or other board code): check it live.
+   Reload the plugin, open the board in a browser (agent-browser), use the
+   feature, and save a screenshot. Name the screenshot path in your note.
+   "Not run live" or "not checked in the app" means FAIL: reject or raise a card.
+5. Check that the outputs match the work (`bb factory show <id>`). If the
    builder recorded none, record them, or `none --reason` when no change is
    needed. Submit needs at least one output.
-5. If all is good: `bb factory submit <id> --note "<what you checked>" --headline "Done: <result>" --bullet ...`.
+6. If all is good: `bb factory submit <id> --note "<what you checked>" --headline "Done: <result>" --bullet ...`.
    Final outputs go to Done; others wait in Shipping until merged or applied.
-6. If not: `bb factory reject <id> --note "<what fails and how to reproduce>"`.
+7. If not: `bb factory reject <id> --note "<what fails and how to reproduce>"`.
    The builder gets the ticket back as rework.
 
 ## When you need the human

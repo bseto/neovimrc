@@ -97,10 +97,13 @@ function EvidenceRow({ t, e }: { t: Ticket; e: Ticket["evidence"][number] }) {
 }
 
 /** One line for all evidence: the latest run per station decides pass or fail. */
+/** The newest run per station decides; a code ticket counts only the repo's fixed check (same rule as the gate). */
 function evidenceLine(t: Ticket): string {
   const stations = [...new Set(t.evidence.map((e) => e.station))];
-  const pass = stations.every((st) => t.evidence.filter((e) => e.station === st).at(-1)!.exitCode === 0);
-  return `${pass ? "✓ tests pass" : "✗ tests fail"} (${stations.join(", ")})`;
+  const code = (t.kind ?? "code") === "code";
+  const last = stations.map((st) => t.evidence.filter((e) => e.station === st).at(-1)!);
+  if (code && last.some((e) => e.check !== true)) return `✗ not the repo check (${stations.join(", ")})`;
+  return `${last.every((e) => e.exitCode === 0) ? (code ? "✓ check passes" : "✓ tests pass") : (code ? "✗ check fails" : "✗ tests fail")} (${stations.join(", ")})`;
 }
 
 const PR = /^https:\/\/github\.com\/([^/]+\/[^/]+)\/pull\/(\d+)$/;

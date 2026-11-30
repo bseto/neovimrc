@@ -52,29 +52,40 @@ test("board RPC decide works; Drop goes to Dropped", async () => {
   await assert.rejects(harness.behavior.callRpc("decide", { id: "F-1", index: 0 }, { experimental_caller: { kind: "plugin", pluginId: "x" } }), /board/);
 });
 
-test("evidence finds the worker's own tool call; refuses when none matches", async () => {
-  const call = (command: string, exitCode: number) => ({ type: "item/completed", data: { item: { type: "commandExecution", command, cwd: tmpdir(), exitCode, status: "completed", aggregatedOutput: "ok\n" } } });
+test("evidence: only the repo's fixed check, in the repo root, unmasked; the host limit is respected", async () => {
+  const repo = await realpath(await mkdtemp(join(tmpdir(), "factory-repo-")));
+  const call = (command: string, exitCode: number, cwd = repo) => ({ type: "item/completed", data: { item: { type: "commandExecution", command, cwd, exitCode, status: "completed", aggregatedOutput: "ok\n" } } });
+  let rows = [call("npm test", 0), call("npm test", 3)]; // newest first
+  const list = async (args: { limit?: string }) => {
+    assert.ok(Number(args.limit) <= 100, `events.list limit ${args.limit} is over the host max of 100`);
+    return rows;
+  };
   const { bb, harness } = createFakePluginHost({
     pluginId: "factory",
-    sdk: { threads: { send: async () => ({}), get: async () => ({ archivedAt: null, status: "idle" }), archive: async () => ({}), storageLocation: async () => ({ storageRootPath: tmpdir() }), events: { list: async () => [call("npm test", 3), call("npm test", 0)].reverse() } } },
+    settings: { checks: JSON.stringify({ [repo]: "npm test" }) },
+    sdk: { threads: { send: async () => ({}), get: async () => ({ archivedAt: null, status: "idle" }), archive: async () => ({}), storageLocation: async () => ({ storageRootPath: tmpdir() }), events: { list } } },
   });
-  const t: Ticket = {
-    id: "F-1", title: "t", body: "", jira: null, repo: "/r", projectId: "p", state: "Build",
+  const mk = (id: string, r: string): Ticket => ({
+    id, title: "t", body: "", jira: null, repo: r, projectId: "p", state: "Build",
     claim: { station: "build", threadId: "w", since: 0, heartbeatAt: 0, nudgedAt: null },
-    builderThreadId: null, rework: false, attempts: 0, handoff: "", summary: null, evidence: [], needs: null, outputs: [], log: [],
-  };
-  await bb.storage.kv.set("board", { nextId: 2, tickets: [t] } satisfies Board);
+    builderThreadId: null, rework: false, attempts: 0, handoff: "", summary: null, evidence: [], needs: null, outputs: [], log: [], parked: true,
+  });
+  await bb.storage.kv.set("board", { nextId: 3, tickets: [mk("F-1", repo), mk("F-2", "/no-check")] } satisfies Board);
   await bb.storage.kv.set("foremanThreadId", "fore");
   await plugin(bb);
   const run = harness.behavior.runCli;
-  assert.match((await run(["evidence", "F-1", "--cmd", "npm run lint"], { threadId: "w" })).stderr ?? "", /no finished tool call/);
-  assert.match((await run(["evidence", "F-1", "--cmd", "npm test"], { threadId: "x" })).stderr ?? "", /claim holder/);
+  const ev = async (cmd: string, threadId = "w", id = "F-1") => (await run(["evidence", id, "--cmd", cmd], { threadId })).stderr ?? "";
+  assert.match(await ev("npm run lint"), /only the repo check/);
+  for (const masked of ["! npm test", "npm test || true", "node --test --test-name-pattern=x"]) assert.match(await ev(masked), /hides failures/);
+  assert.match(await ev("npm test", "w", "F-2"), /no check command is set/);
+  assert.match(await ev("npm test", "x"), /claim holder/);
   assert.equal((await run(["run", "F-1", "--", "npm", "test"], { threadId: "w" })).exitCode, 1);
-  const ok = await run(["evidence", "F-1", "--cmd", "npm test"], { threadId: "w" });
-  assert.equal(ok.exitCode, 0, ok.stderr);
+  rows = [call("npm test", 0, tmpdir())];
+  assert.match(await ev("npm test"), /repo root/);
+  rows = [call("npm test", 0), call("npm test", 3)];
+  assert.equal(await ev("npm test"), "");
   const e = (await bb.storage.kv.get<Board>("board"))!.tickets[0].evidence[0];
-  assert.equal(e.exitCode, 0);
-  assert.equal(e.tail, "ok\n");
+  assert.deepEqual([e.exitCode, e.tail, e.check], [0, "ok\n", true]);
 });
 
 test("add takes a kind: default code, rejects unknown", async () => {
@@ -85,9 +96,9 @@ test("add takes a kind: default code, rejects unknown", async () => {
   assert.notEqual((await add("--kind", "bogus")).exitCode, 0);
 });
 
-test("archive and unarchive work from the CLI and the board; show still reads an Archived ticket", async () => {
+test("archive and unarchive are human-only (board RPC, not the CLI); show still reads an Archived ticket", async () => {
   const { harness, run, bb, board } = await host();
-  assert.match((await run(["archive", "F-1"], {})).stderr ?? "", /only a Done/);
+  await assert.rejects(harness.behavior.callRpc("archive", { id: "F-1", archived: true }), /only a Done/);
   const t = await board();
   t.state = "Done";
   t.claim = null;
@@ -95,7 +106,10 @@ test("archive and unarchive work from the CLI and the board; show still reads an
   await harness.behavior.callRpc("archive", { id: "F-1", archived: true });
   assert.equal((await board()).state, "Archived");
   assert.match((await run(["show", "F-1"], {})).stdout ?? "", /F-1/);
-  assert.equal((await run(["unarchive", "F-1"], {})).exitCode, 0);
+  for (const cmd of ["archive", "unarchive"]) for (const ctx of [{}, { threadId: "fore" }]) assert.match((await run([cmd, "F-1"], ctx)).stderr ?? "", /Factory board/);
+  assert.equal((await board()).state, "Archived");
+  await assert.rejects(harness.behavior.callRpc("archive", { id: "F-1", archived: false }, { experimental_caller: { kind: "plugin", pluginId: "x" } }), /board/);
+  await harness.behavior.callRpc("archive", { id: "F-1", archived: false });
   assert.equal((await board()).state, "Done");
 });
 
