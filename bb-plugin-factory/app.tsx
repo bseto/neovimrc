@@ -1,6 +1,6 @@
 // Factory v2 page: a Board of tickets by state, and a Floor of pixel villagers at their stations.
 import { useCallback, useEffect, useRef, useState } from "react";
-import type { CSSProperties, PointerEvent as ReactPointerEvent, ReactNode } from "react";
+import type { CSSProperties, FormEvent, PointerEvent as ReactPointerEvent, ReactNode } from "react";
 import { definePluginApp, Markdown, ThreadChat, useBbNavigate, useRealtime, useRpc } from "@get-bb/plugin-sdk/app";
 import type { FactoryState, Output, rpcContract, Ticket } from "./server";
 import type { ChangeBy, ChangeField } from "./lib/factory";
@@ -227,6 +227,37 @@ function showCard(id: string): boolean {
   return true;
 }
 
+/** A Needs human card: question, why, where, steps and the option buttons. The board card and the ticket window show it. */
+function NeedsBlock({ t, n, now, act }: { t: Ticket; n: NonNullable<Ticket["needs"]>; now: number; act: Actions }) {
+  return (
+    <div className="flex flex-col gap-1.5">
+      <div className="cos-sec">Question</div>
+      <div className="font-semibold leading-snug text-foreground"><CopyText text={n.ask} /></div>
+      {n.why ? (
+        <>
+          <div className="cos-sec">Why</div>
+          <div className="leading-snug text-muted-foreground"><CopyText text={n.why} /></div>
+        </>
+      ) : null}
+      <div className="cos-sec">Where we are</div>
+      <div className="leading-snug text-muted-foreground"><CopyText text={n.where ?? n.next ?? ""} /></div>
+      {n.steps?.length ? (
+        <ol className="ml-4 list-decimal space-y-0.5 leading-relaxed text-foreground marker:text-muted-foreground">
+          {n.steps.map((step, i) => <li key={i}><CopyText text={step} /></li>)}
+        </ol>
+      ) : null}
+      <div className="cos-sec">Options</div>
+      {n.options.map((o, i) => (
+        <Button key={i} size="sm" variant={o.action ? "secondary" : "outline"} className="h-auto flex-col items-start gap-0.5 py-1 text-left" onClick={() => act.decide(t.id, i)}>
+          <span className="flex min-w-0 items-center gap-1 whitespace-normal font-semibold">{o.action ? <Icon name="Play" className="size-3 shrink-0" /> : null}{o.label}</span>
+          <span className="min-w-0 whitespace-normal font-normal text-muted-foreground">{o.effect ?? `→ ${o.to}`}</span>
+        </Button>
+      ))}
+      <div className="text-[11px] text-muted-foreground">Asked {ago(now - n.at)} ago</div>
+    </div>
+  );
+}
+
 function TicketCard({ t, s, now, act, openTicket }: { t: Ticket; s: FactoryState; now: number; act: Actions; openTicket: (id: string) => void }) {
   const stage = stageOf(t);
   const navigate = useBbNavigate();
@@ -304,33 +335,7 @@ function TicketCard({ t, s, now, act, openTicket }: { t: Ticket; s: FactoryState
               {t.summary.bullets.map((b, i) => <li key={i}>{b}</li>)}
             </ul>
           ) : null}
-          {t.needs ? (
-            <div className="flex flex-col gap-1.5">
-              <div className="cos-sec">Question</div>
-              <div className="font-semibold leading-snug text-foreground"><CopyText text={t.needs.ask} /></div>
-              {t.needs.why ? (
-                <>
-                  <div className="cos-sec">Why</div>
-                  <div className="leading-snug text-muted-foreground"><CopyText text={t.needs.why} /></div>
-                </>
-              ) : null}
-              <div className="cos-sec">Where we are</div>
-              <div className="leading-snug text-muted-foreground"><CopyText text={t.needs.where ?? t.needs.next ?? ""} /></div>
-              {t.needs.steps?.length ? (
-                <ol className="ml-4 list-decimal space-y-0.5 leading-relaxed text-foreground marker:text-muted-foreground">
-                  {t.needs.steps.map((step, i) => <li key={i}><CopyText text={step} /></li>)}
-                </ol>
-              ) : null}
-              <div className="cos-sec">Options</div>
-              {t.needs.options.map((o, i) => (
-                <Button key={i} size="sm" variant={o.action ? "secondary" : "outline"} className="h-auto flex-col items-start gap-0.5 py-1 text-left" onClick={() => act.decide(t.id, i)}>
-                  <span className="flex min-w-0 items-center gap-1 whitespace-normal font-semibold">{o.action ? <Icon name="Play" className="size-3 shrink-0" /> : null}{o.label}</span>
-                  <span className="min-w-0 whitespace-normal font-normal text-muted-foreground">{o.effect ?? `→ ${o.to}`}</span>
-                </Button>
-              ))}
-              <div className="text-[11px] text-muted-foreground">Asked {ago(now - t.needs.at)} ago</div>
-            </div>
-          ) : null}
+          {t.needs ? <NeedsBlock t={t} n={t.needs} now={now} act={act} /> : null}
           {t.evidence.length ? (
             <div>
               <button type="button" aria-expanded={showEvidence} onClick={() => setShowEvidence(!showEvidence)} className="text-[11px] font-medium hover:underline" style={{ color: evidenceLine(t).startsWith("✓") ? "var(--cos-c-ok)" : "var(--cos-c-bad)" }}>
@@ -786,6 +791,93 @@ function History({ t, sec }: { t: Ticket; sec: string }) {
   );
 }
 
+const liveThread = (id: string | null | undefined) => (id && !id.startsWith("pending-") ? id : null);
+
+/** Right side of the ticket window: chat with the claim holder, or the planner (tab), or the Shipping agent's status. Sends go through the chat RPC, which logs them on the ticket. */
+/** A chat timeline that opens at the newest message and follows new ones while the user stays near the bottom. */
+function StickyTimeline({ threadId }: { threadId: string }) {
+  const box = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const el = box.current;
+    const inner = el?.firstElementChild;
+    if (!el || !inner) return;
+    let stick = true;
+    const onScroll = () => { stick = el.scrollHeight - el.scrollTop - el.clientHeight < 80; };
+    const ro = new ResizeObserver(() => { if (stick) el.scrollTop = el.scrollHeight; });
+    el.addEventListener("scroll", onScroll);
+    ro.observe(inner);
+    return () => { ro.disconnect(); el.removeEventListener("scroll", onScroll); };
+  }, []);
+  return (
+    <div ref={box} className="min-h-0 flex-1 overflow-y-auto">
+      <div><ThreadChat threadId={threadId} variant="timeline" layout="document" /></div>
+    </div>
+  );
+}
+
+function AgentPanel({ t, s, plan, act, rpc, report, refetch }: { t: Ticket; s: FactoryState; plan: Ticket | undefined; act: Actions; rpc: Rpc; report: (e: unknown) => void; refetch: () => void }) {
+  const worker = liveThread(t.claim?.threadId) ? t.claim : null;
+  // The server is the authority (chatTargets); this mirrors it so the tab only shows when the send can work.
+  const planner = liveThread(t.plannerThreadId) ?? (plan?.state === "Plan" ? liveThread(plan.plannerThreadId) : null);
+  const [tab, setTab] = useState<"worker" | "planner">(worker || !planner ? "worker" : "planner");
+  const [text, setText] = useState("");
+  const [sending, setSending] = useState(false);
+  const to = tab === "planner" && planner ? "planner" : worker ? "worker" : null;
+  const threadId = to === "worker" ? worker!.threadId : to === "planner" ? planner : null;
+  const shipping = to === null && t.state === "Shipping";
+  const now = Date.now();
+  const station = worker?.station;
+  const send = (e: FormEvent) => {
+    e.preventDefault();
+    if (to === null || !text.trim()) return;
+    setSending(true);
+    rpc.call("chat", { id: t.id, to, text }).then(() => { setText(""); refetch(); }, report).finally(() => setSending(false));
+  };
+  const status = threadId ? s.threads[threadId]?.status ?? "starting" : null;
+  const head = to === "worker" && station
+    ? { name: `${STAGE_LABEL[station]} worker`, color: `var(--fx-${station})`, sub: `${chip(resolve(s.models, t, station))} · ${status} · holds the ticket for ${ago(now - worker!.since)}` }
+    : to === "planner"
+      ? { name: "Planner", color: "var(--fx-plan)", sub: `${status} · plans ${t.state === "Plan" ? t.id : plan?.id ?? ""}` }
+      : shipping
+        ? { name: "Shipping agent", color: "var(--fx-ship)", sub: `${chip(s.models.column.ship)} · read-only · ${s.shipper.polledAt ? `last read ${ago(now - s.shipper.polledAt)} ago` : "no read yet"}` }
+        : { name: "No agent", color: "var(--muted-foreground)", sub: "Nothing holds this ticket now." };
+  return (
+    <aside aria-label="Agent panel" className="flex min-h-[420px] min-w-0 flex-col border-t border-border bg-background/40 md:min-h-0 md:border-t-0">
+      <div className="flex shrink-0 items-center gap-3 border-b border-border px-4 py-3">
+        <span className="grid size-9 shrink-0 place-items-center border" style={{ borderColor: head.color, color: head.color }}><Icon name="Bot" className="size-4" /></span>
+        <div className="flex min-w-0 flex-1 flex-col">
+          <span className="truncate text-base font-bold" style={{ fontFamily: "var(--fx-head)", color: head.color }}>{head.name}</span>
+          <span className="truncate text-[11px] text-muted-foreground">{head.sub}</span>
+        </div>
+        {worker && planner ? (
+          <span role="tablist" aria-label="Chat with" className="inline-flex shrink-0 border border-input text-[11px]">
+            {(["worker", "planner"] as const).map((k) => (
+              <button key={k} type="button" role="tab" aria-selected={tab === k} className={cn("px-2 py-1 capitalize", tab === k ? "bg-secondary font-semibold" : "text-muted-foreground hover:text-foreground")} onClick={() => setTab(k)}>{k}</button>
+            ))}
+          </span>
+        ) : null}
+      </div>
+      {t.needs ? <div className="max-h-[45%] shrink-0 overflow-y-auto border-b border-border p-4 text-xs"><NeedsBlock t={t} n={t.needs} now={now} act={act} /></div> : null}
+      {threadId ? <StickyTimeline key={threadId} threadId={threadId} /> : (
+        <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-2 p-6 text-center text-[12px] text-muted-foreground">
+          {shipping ? (
+            <>
+              <span>The Shipping agent watches this ticket's PR. It flags CI failures and new comments. It takes no messages.</span>
+              {t.outputs.map((o, i) => <OutputChip key={i} o={o} />)}
+            </>
+          ) : <span className="max-w-[280px]">No chat: no worker holds this ticket now. The chat opens when a worker claims it.</span>}
+        </div>
+      )}
+      {to ? (
+        <form onSubmit={send} className="flex shrink-0 gap-2 border-t border-border p-3">
+          <Input aria-label={`Message the ${to === "worker" ? head.name.toLowerCase() : "planner"}`} className="h-10 flex-1 rounded-none" placeholder={to === "planner" ? "Ask the planner to change this ticket…" : `Tell the ${head.name.toLowerCase()} something…`} value={text} onChange={(e) => setText(e.target.value)} disabled={sending} />
+          <Button type="submit" aria-label="Send" className="size-10 shrink-0 rounded-none p-0" disabled={sending || !text.trim()}><Icon name="ArrowUp" className="size-4" /></Button>
+        </form>
+      ) : null}
+    </aside>
+  );
+}
+
 function TicketWindow({ s, id, act, rpc, report, refetch, compact, open, close }: { s: FactoryState; id: string; act: Actions; rpc: Rpc; report: (e: unknown) => void; refetch: () => void; compact: boolean; open: (id: string) => void; close: () => void }) {
   const t = s.tickets.find((x) => x.id === id);
   const closeRef = useRef<HTMLButtonElement>(null);
@@ -888,11 +980,7 @@ function TicketWindow({ s, id, act, rpc, report, refetch, compact, open, close }
               </section>
             ) : null}
           </div>
-          <aside aria-label="Agent panel" className="flex min-h-[200px] min-w-0 flex-col items-center justify-center gap-2 border-t border-border bg-background/40 p-6 text-center text-muted-foreground md:border-t-0">
-            <span className="grid size-10 place-items-center border" style={{ borderColor: "var(--fx-plan)", color: "var(--fx-plan)" }}><Icon name="Bot" className="size-5" /></span>
-            <span className="fx-label text-[11px]">Agent panel</span>
-            <span className="max-w-[260px] text-[12px]">The planner chat for this ticket shows here in a later release.</span>
-          </aside>
+          <AgentPanel key={t.id} t={t} s={s} plan={plan} act={act} rpc={rpc} report={report} refetch={refetch} />
         </div>
         {ready ? (
           <footer className="flex shrink-0 flex-wrap items-center gap-2 border-t border-border px-4 py-3 md:px-5">

@@ -605,3 +605,22 @@ test("start_now: board RPC only (plugins refused); refused while blocked", async
   assert.equal(after.tickets[0].id, "F-3");
   assert.equal(after.tickets[0].log.find((l) => l.text === "start now by board")?.text, "start now by board");
 });
+
+test("chat RPC: the board's message reaches the claim holder and is logged; refused for agents and when nothing holds the ticket", async () => {
+  const sent: { threadId: string; input: unknown }[] = [];
+  const { bb, harness } = createFakePluginHost({
+    pluginId: "factory",
+    sdk: { threads: { send: async (m: { threadId: string; input: unknown }) => (sent.push(m), {}), get: async () => ({ archivedAt: null, status: "idle" }) } },
+  });
+  const base = { jira: null, repo: "/r", projectId: "p", builderThreadId: null, rework: false, attempts: 0, handoff: "", summary: null, evidence: [], needs: null, outputs: [], log: [] };
+  const held: Ticket = { ...base, id: "F-1", title: "A", body: "", state: "Build", claim: { station: "build", threadId: "w", since: 0, heartbeatAt: Date.now(), nudgedAt: null } };
+  const free: Ticket = { ...base, id: "F-2", title: "B", body: "", state: "Ready", claim: null, parked: true };
+  await bb.storage.kv.set("board", { nextId: 3, tickets: [held, free] } satisfies Board);
+  await plugin(bb);
+  const call = harness.behavior.callRpc;
+  await assert.rejects(call("chat", { id: "F-1", to: "worker", text: "hi" }, { experimental_caller: { kind: "plugin", pluginId: "x" } }), /only the Factory board/);
+  await assert.rejects(call("chat", { id: "F-2", to: "worker", text: "hi" }), /no worker holds/);
+  assert.deepEqual(await call("chat", { id: "F-1", to: "worker", text: "Use the helper." }), { threadId: "w" });
+  assert.match(JSON.stringify(sent.find((m) => m.threadId === "w")?.input), /Message from the human \(Factory board\) on F-1:\\nUse the helper\./);
+  assert.equal((await readBoard(bb.storage.kv)).tickets[0].log.at(-1)?.text, "human to build worker: Use the helper.");
+});

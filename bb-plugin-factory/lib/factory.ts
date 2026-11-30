@@ -757,3 +757,23 @@ export function addBatch(b: Board, items: BatchItem[], projectId: string, now: n
   }
   return ids;
 }
+
+/** Who the ticket window chats with: the claim holder (worker) and the ticket's planner. null when nothing holds that role. */
+export function chatTargets(b: Board, t: Ticket): { worker: { threadId: string; station: Station } | null; planner: string | null } {
+  const live = (id: string | null | undefined) => (id && !id.startsWith("pending-") ? id : null);
+  const w = live(t.claim?.threadId) ? { threadId: t.claim!.threadId, station: t.claim!.station } : null;
+  return { worker: w, planner: live(t.plannerThreadId) ?? live(planOf(b, t.id)?.plannerThreadId) };
+}
+
+/** The human sends a chat message from the ticket window: logs it on the ticket and returns the thread to send it to. */
+export function humanChat(b: Board, id: string, to: "worker" | "planner", text: string, now: number): string {
+  const t = b.tickets.find((x) => x.id === id);
+  if (!t) throw new Error(`No ticket ${id}.`);
+  const msg = text.trim();
+  if (!msg) throw new Error("Write a message first.");
+  const c = chatTargets(b, t);
+  const threadId = to === "worker" ? c.worker?.threadId : c.planner;
+  if (!threadId) throw new Error(`${t.id}: no ${to} holds this ticket now, so there is no one to chat with.`);
+  t.log.push({ at: now, text: `human to ${to === "worker" ? `${c.worker!.station} worker` : "planner"}: ${msg}` });
+  return threadId;
+}

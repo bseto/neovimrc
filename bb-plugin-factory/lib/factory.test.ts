@@ -4,7 +4,7 @@ import { mkdtemp, mkdir, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { artifactIndex, criteriaVersion, stampAt, toDo } from "./stamp.ts";
-import { activeCount, addBatch, addOutput, addPlanTickets, ticketKey, TICKET_MAX_BYTES, MASKED, applyStall, archiveDue, proposePlan, askPlanner, answerWorker, setDrafts, editDraft, markReady, missingHeadings, startNow, acceptanceOf, startState, claim, decide, DROP, insideRoot, makeSummary, markOutput, moveTicket, nextDispatches, plannersDue, planOf, plannerBrief, settlePlans, prioritize, raiseNeeds, workerNeeds, reject, serialStore, setArchived, settle, stallAction, stallDue, heartbeat, NUDGE_GRACE_MS, submit, waitsOn, recordChange, type Board, type Ticket } from "./factory.ts";
+import { activeCount, addBatch, chatTargets, humanChat, addOutput, addPlanTickets, ticketKey, TICKET_MAX_BYTES, MASKED, applyStall, archiveDue, proposePlan, askPlanner, answerWorker, setDrafts, editDraft, markReady, missingHeadings, startNow, acceptanceOf, startState, claim, decide, DROP, insideRoot, makeSummary, markOutput, moveTicket, nextDispatches, plannersDue, planOf, plannerBrief, settlePlans, prioritize, raiseNeeds, workerNeeds, reject, serialStore, setArchived, settle, stallAction, stallDue, heartbeat, NUDGE_GRACE_MS, submit, waitsOn, recordChange, type Board, type Ticket } from "./factory.ts";
 
 const ticket = (): Ticket => ({
   id: "F-1", title: "t", body: "", jira: null, repo: "/r", projectId: "p", state: "Ready", claim: null,
@@ -727,4 +727,23 @@ test("history: recordChange skips no-ops; Verify stores the criteria version it 
   addOutput(t, "v", "commit", "abc", "", 14);
   submit(t, "v", "", 15);
   assert.equal(t.verify?.verdict, "passed");
+});
+
+test("ticket chat targets the claim holder and the planner; no chat when nothing holds the ticket", () => {
+  const plan: Ticket = { ...ticket(), id: "F-1", state: "Plan", plannerThreadId: "thr_plan", items: ["F-2"] };
+  const t: Ticket = { ...ticket(), id: "F-2", state: "Build", claim: { station: "build", threadId: "thr_w", since: 0, heartbeatAt: 0, nudgedAt: null } };
+  const b: Board = { nextId: 3, tickets: [plan, t] };
+  assert.deepEqual(chatTargets(b, t), { worker: { threadId: "thr_w", station: "build" }, planner: "thr_plan" });
+  assert.equal(humanChat(b, "F-2", "worker", "  check the edge case ", 5), "thr_w");
+  assert.deepEqual(t.log.at(-1), { at: 5, text: "human to build worker: check the edge case" });
+  assert.equal(humanChat(b, "F-2", "planner", "why?", 6), "thr_plan");
+  assert.deepEqual(chatTargets(b, plan).planner, "thr_plan");
+  t.claim = { station: "verify", threadId: "pending-x", since: 0, heartbeatAt: 0, nudgedAt: null };
+  assert.equal(chatTargets(b, t).worker, null, "a pending claim has no thread yet");
+  t.claim = null;
+  assert.equal(chatTargets(b, t).worker, null);
+  const logs = t.log.length;
+  assert.throws(() => humanChat(b, "F-2", "worker", "hi", 7), /no worker holds/);
+  assert.throws(() => humanChat(b, "F-2", "planner", " ", 7), /Write a message/);
+  assert.equal(t.log.length, logs, "a refused message is not logged");
 });
