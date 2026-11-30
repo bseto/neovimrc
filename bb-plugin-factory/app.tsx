@@ -608,7 +608,7 @@ function AgentCard({ t, s, now, col }: { t: Ticket; s: FactoryState; now: number
           {v === "waiting" ? <i className="absolute -right-1.5 -top-1.5 grid size-3.5 place-items-center text-[9px] font-bold not-italic text-black" style={{ background: "var(--fx-needs)" }}>?</i> : null}
         </span>
         <div className="flex min-w-0 flex-1 flex-col">
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-x-2">
             <span className="fx-mono whitespace-nowrap text-[11px] text-muted-foreground">{t.id}</span>
             <span className="fx-tag">{t.claim?.station ?? t.kind ?? "code"}</span>
             <span className="flex-1" />
@@ -631,7 +631,7 @@ function ShipperCard({ s, now }: { s: FactoryState; now: number }) {
   return (
     <div className="cos-card relative flex min-w-0 flex-col gap-1.5 border border-border bg-card p-3 text-xs" style={colAccent("Shipping")}>
       <Corners />
-      <div className="flex items-center gap-2">
+      <div className="flex flex-wrap items-center gap-x-2">
         <span className="fx-mono whitespace-nowrap text-[11px] text-muted-foreground">watcher</span>
         <span className="fx-tag">read-only</span>
         <span className="flex-1" />
@@ -704,13 +704,14 @@ function FloorView({ s, now, rpc, report, refetch }: { s: FactoryState; now: num
           {LANES.map((l) => {
             const items = l.col === "Shipping" ? [] : s.tickets.filter((t) => t.state === l.col && t.claim !== null);
             const agents = l.col === "Shipping" ? 1 : items.length;
+            const count = `${agents} ${l.noun}${agents === 1 ? "" : "s"}${l.col === "Shipping" ? ` · ${s.tickets.filter((t) => t.state === "Shipping" || (t.state === "Needs human" && t.needs?.from === "Shipping")).length} watched` : ""}`;
             return (
               <section key={l.col} aria-label={l.label} style={colAccent(l.col)} className="fx-col relative flex min-w-0 flex-col gap-2 border border-border bg-background/60 p-2">
                 <Corners />
                 <h3 className="flex items-center gap-2 px-1" style={{ color: "var(--cos-ac)" }}>
                   <span className="inline-block h-2.5 w-2.5 shrink-0" style={{ background: "var(--cos-ac)" }} />
                   <span className="fx-title whitespace-nowrap text-base">{l.label}</span>
-                  <span className="min-w-0 truncate whitespace-nowrap text-[11px] text-muted-foreground">{agents} {l.noun}{agents === 1 ? "" : "s"}{l.col === "Shipping" ? ` · ${s.tickets.filter((t) => t.state === "Shipping" || (t.state === "Needs human" && t.needs?.from === "Shipping")).length} watched` : ""}</span>
+                  <span className="min-w-0 truncate whitespace-nowrap text-[11px] text-muted-foreground" title={count}>{count}</span>
                   {l.stage ? (
                     <button type="button" aria-label={`${l.label} lane settings`} aria-expanded={panel === l.col} className="ml-auto p-1 text-muted-foreground hover:text-foreground" onClick={() => setPanel(panel === l.col ? null : l.col)}>
                       <Icon name="SlidersHorizontal" className="size-3.5" />
