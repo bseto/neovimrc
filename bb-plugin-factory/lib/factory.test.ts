@@ -60,8 +60,8 @@ test("gate: the newest run counts; a code ticket needs the repo check; research 
   assert.equal(submit(t, "b", "n", 5), "Verify");
 });
 
-test("archive, unarchive, decide and mark are human-only on the CLI", () => {
-  for (const c of ["archive", "unarchive", "decide", "mark"]) assert.match(HUMAN_ONLY[c], /Factory board/);
+test("decide and mark are human-only on the CLI", () => {
+  for (const c of ["decide", "mark"]) assert.match(HUMAN_ONLY[c], /Factory board/);
   assert.ok(MASKED.test("! npm test") && MASKED.test("npm test || true") && MASKED.test("node --test --test-name-pattern=x"));
   assert.ok(!MASKED.test("cd bb-plugin-factory && npm test && npx tsc --noEmit -p ."));
 });

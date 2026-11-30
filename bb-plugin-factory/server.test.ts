@@ -22,7 +22,7 @@ async function host() {
   const send = async () => void (await bb.storage.kv.set("foremanNote", { text: "note", at: Date.now() }));
   const { bb, harness } = createFakePluginHost({
     pluginId: "factory",
-    sdk: { threads: { send, get: async () => ({ archivedAt: null, status: "idle" }), archive: async () => ({}), clearContext: async () => ({}) } },
+    sdk: { plugins: { callRpc: async () => ({ cosThreadId: "cos" }) }, threads: { send, get: async () => ({ archivedAt: null, status: "idle" }), archive: async () => ({}), clearContext: async () => ({}) } },
   });
   const t: Ticket = {
     id: "F-1", title: "t", body: "", jira: null, repo: "/r", projectId: "p", state: "Build",
@@ -57,6 +57,21 @@ test("board RPC decide works; Drop goes to Dropped", async () => {
   await new Promise((r) => setTimeout(r, 20)); // the archive runs after the reply
   assert.deepEqual(harness.inspection.sdk.callsTo("threads.archive"), [[{ threadId: "w" }]]);
   await assert.rejects(harness.behavior.callRpc("decide", { id: "F-1", index: 0 }, { experimental_caller: { kind: "plugin", pluginId: "x" } }), /board/);
+});
+
+test("the Foreman and the CoS thread can archive and unarchive; the log names the actor", async () => {
+  const { run, bb, board } = await host();
+  const t = await board();
+  t.state = "Done";
+  t.claim = null;
+  await bb.storage.kv.set("board", { nextId: 2, tickets: [t] } satisfies Board);
+  for (const [threadId, who] of [["fore", "Foreman"], ["cos", "CoS"]]) {
+    assert.equal((await run(["archive", "F-1"], { threadId })).exitCode, 0);
+    assert.equal((await board()).state, "Archived");
+    assert.equal((await run(["unarchive", "F-1"], { threadId })).exitCode, 0);
+    assert.equal((await board()).state, "Done");
+    assert.deepEqual((await board()).log.slice(-4).filter((e) => e.text.endsWith(who)).map((e) => e.text), [`archived by ${who}`, `unarchived by ${who}`]);
+  }
 });
 
 test("evidence: only the repo's fixed check, in the repo root, unmasked; the host limit is respected", async () => {
@@ -103,7 +118,7 @@ test("add takes a kind: default code, rejects unknown", async () => {
   assert.notEqual((await add("--kind", "bogus")).exitCode, 0);
 });
 
-test("archive and unarchive are human-only (board RPC, not the CLI); show still reads an Archived ticket", async () => {
+test("archive and unarchive: workers are refused on the CLI; the board RPC works; show still reads an Archived ticket", async () => {
   const { harness, run, bb, board } = await host();
   await assert.rejects(harness.behavior.callRpc("archive", { id: "F-1", archived: true }), /only a Done/);
   const t = await board();
@@ -113,20 +128,20 @@ test("archive and unarchive are human-only (board RPC, not the CLI); show still 
   await harness.behavior.callRpc("archive", { id: "F-1", archived: true });
   assert.equal((await board()).state, "Archived");
   assert.match((await run(["show", "F-1"], {})).stdout ?? "", /F-1/);
-  for (const cmd of ["archive", "unarchive"]) for (const ctx of [{}, { threadId: "fore" }]) assert.match((await run([cmd, "F-1"], ctx)).stderr ?? "", /Factory board/);
+  for (const cmd of ["archive", "unarchive"]) for (const ctx of [{}, { threadId: "w" }]) assert.match((await run([cmd, "F-1"], ctx)).stderr ?? "", /Foreman or the Chief of Staff/);
   assert.equal((await board()).state, "Archived");
   await assert.rejects(harness.behavior.callRpc("archive", { id: "F-1", archived: false }, { experimental_caller: { kind: "plugin", pluginId: "x" } }), /board/);
   await harness.behavior.callRpc("archive", { id: "F-1", archived: false });
   assert.equal((await board()).state, "Done");
 });
 
-test("a Dropped ticket archives and returns to Dropped; still human-only", async () => {
+test("a Dropped ticket archives and returns to Dropped; workers are refused", async () => {
   const { harness, run, bb, board } = await host();
   const t = await board();
   t.state = "Dropped";
   t.claim = null;
   await bb.storage.kv.set("board", { nextId: 2, tickets: [t] } satisfies Board);
-  for (const ctx of [{}, { threadId: "fore" }]) assert.match((await run(["archive", "F-1"], ctx)).stderr ?? "", /Factory board/);
+  for (const ctx of [{}, { threadId: "w" }]) assert.match((await run(["archive", "F-1"], ctx)).stderr ?? "", /Foreman or the Chief of Staff/);
   await assert.rejects(harness.behavior.callRpc("archive", { id: "F-1", archived: true }, { experimental_caller: { kind: "plugin", pluginId: "x" } }), /board/);
   assert.equal((await board()).state, "Dropped");
   await harness.behavior.callRpc("archive", { id: "F-1", archived: true });

@@ -374,8 +374,6 @@ export function nextDispatches(b: Board, pool = DEFAULT_POOL): string[] {
 
 /** Human-only `bb factory` commands. Any thread can unset BB_THREAD_ID, so the CLI never counts as the human. */
 export const HUMAN_ONLY: Record<string, string> = {
-  archive: "Refused: archive on the Factory board.",
-  unarchive: "Refused: move back to Done on the Factory board.",
   decide: "Refused: answer on the Factory board.",
   mark: "Refused: mark outputs on the Factory board.",
 };

@@ -44,7 +44,8 @@ own kv, skills and memory tags.
   (`none` needs a reason). A code ticket also needs a `commit` or `pr` output
   and a check on a clean tree (no `+dirty`).
 - A claimed code ticket in Needs human keeps its repo lock and its pool slot.
-- Human-only (board, not CLI): answer cards, mark outputs, archive and unarchive.
+- Human-only (board, not CLI): answer cards and mark outputs.
+- `archive` and `unarchive` also work from the Foreman thread and the Chief of Staff thread. Workers are refused.
 - Outputs (`bb factory output`): pr, report, doc, commit, jira, none. PR status
   comes from `gh`, commit status from `git` (every 10 min). Non-final outputs
   wait in Shipping. Shipping goes to Done when all are final. A StackAdapt/infra

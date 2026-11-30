@@ -267,6 +267,9 @@ export default async function plugin(bb: BbPluginApi) {
   });
   const getForeman = async () => (await bb.storage.kv.get<string>("foremanThreadId")) ?? null;
   let foremanId = await getForeman();
+  // The CoS plugin keeps its thread id in its own kv and returns it from state_get.
+  const getCos = () =>
+    bb.sdk.plugins.callRpc({ pluginId: "chief-of-staff", method: "state_get", input: null, outputSchema: z.object({ cosThreadId: z.string().nullable() }) }).then((s) => s.cosThreadId, () => null);
   const say = (threadId: string, msg: string) =>
     bb.sdk.threads.send({ threadId, mode: "auto", input: text(msg) }).catch((e) => bb.log.warn(`send to ${threadId} failed: ${e}`));
   const tell = (msg: string) => void (foremanId && say(foremanId, `[factory] ${msg}`));
@@ -761,8 +764,8 @@ export default async function plugin(bb: BbPluginApi) {
       { name: "output", summary: "Record what the ticket made", usage: `bb factory output <id> <${OUTPUT_KINDS.join("|")}> [<link>] [--reason <text>]` },
       { name: "plan", summary: "Add a Plan ticket for a Jira key", usage: "bb factory plan <JIRA-KEY> --repo <path> [--body <text>]" },
       { name: "propose", summary: "Plan worker: propose the breakdown", usage: "bb factory propose <id> --item <json>..." },
-      { name: "archive", summary: "Human only: archive on the Factory board", usage: "bb factory archive <id>" },
-      { name: "unarchive", summary: "Human only: move back to Done on the Factory board", usage: "bb factory unarchive <id>" },
+      { name: "archive", summary: "Foreman and Chief of Staff only: hide a Done or Dropped ticket", usage: "bb factory archive <id>" },
+      { name: "unarchive", summary: "Foreman and Chief of Staff only: bring an Archived ticket back", usage: "bb factory unarchive <id>" },
       { name: "pool", summary: "Show or set the pool size (max active workers)", usage: "bb factory pool [<n>]" },
       { name: "foreman", summary: "Show the Foreman", usage: "bb factory foreman" },
       { name: "note", summary: "Show or set the Foreman's handoff note", usage: `bb factory note [--set "<text>"]` },
@@ -938,9 +941,19 @@ export default async function plugin(bb: BbPluginApi) {
           }
           case "decide":
           case "mark":
-          case "archive":
-          case "unarchive":
             return { exitCode: 1, stderr: HUMAN_ONLY[command] };
+          case "archive":
+          case "unarchive": {
+            if (!id) break;
+            const by = ctx.threadId === undefined ? null : ctx.threadId === (await getForeman()) ? "Foreman" : ctx.threadId === (await getCos()) ? "CoS" : null;
+            if (by === null) return { exitCode: 1, stderr: `Refused: only the Foreman or the Chief of Staff thread can ${command}. Others use the Factory board.` };
+            const to = await store.ticket(id, (t) => {
+              const to = setArchived(t, command === "archive", now);
+              t.log.push({ at: now, text: `${command}d by ${by}` });
+              return to;
+            });
+            return ok({ state: to }, `${id.toUpperCase()} -> ${to}`);
+          }
           case "pool": {
             if (id) await setPool(Number(id));
             return ok({ pool }, `Pool size ${pool}: at most ${pool} active workers; extra Ready tickets wait.`);
