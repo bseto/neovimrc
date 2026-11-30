@@ -199,7 +199,7 @@ test("edit: validates repo and changes an unclaimed Ready ticket", async () => {
   let t = await board();
   assert.deepEqual([t.title, t.jira, t.repo], ["New", "DB-1", await realpath(dir)]);
   assert.equal(t.log.at(-1)?.text, "edited: title, repo, jira by Foreman");
-  assert.deepEqual(await harness.behavior.callRpc("edit", { id: "F-1", title: "New", body: "b", repo: dir, jira: "" }), { state: "Ready" });
+  assert.deepEqual(await harness.behavior.callRpc("edit", { id: "F-1", title: "New", body: "b", repo: dir, jira: "" }), { state: "Ready", notified: null });
   t = await board();
   assert.deepEqual([t.body, t.jira, t.log.at(-1)?.text], ["b", null, "edited: body, jira by board"]);
   await assert.rejects(harness.behavior.callRpc("edit", { id: "F-1", title: "New" }, { experimental_caller: { kind: "plugin", pluginId: "x" } }), /board/);
@@ -623,4 +623,31 @@ test("chat RPC: the board's message reaches the claim holder and is logged; refu
   assert.deepEqual(await call("chat", { id: "F-1", to: "worker", text: "Use the helper." }), { threadId: "w" });
   assert.match(JSON.stringify(sent.find((m) => m.threadId === "w")?.input), /Message from the human \(Factory board\) on F-1:\\nUse the helper\./);
   assert.equal((await readBoard(bb.storage.kv)).tickets[0].log.at(-1)?.text, "human to build worker: Use the helper.");
+});
+
+test("edit notify: the board's direct edit sends the diff to the planner when checked, not when unchecked; refused while claimed", async () => {
+  const sent: { threadId: string; input: unknown }[] = [];
+  const { bb, harness } = createFakePluginHost({
+    pluginId: "factory",
+    sdk: { threads: { send: async (m: { threadId: string; input: unknown }) => (sent.push(m), {}), get: async () => ({ archivedAt: null, status: "idle" }) } },
+  });
+  const base = { jira: null, repo: "/r", projectId: "p", builderThreadId: null, rework: false, attempts: 0, handoff: "", summary: null, evidence: [], needs: null, outputs: [], log: [] };
+  const plan: Ticket = { ...base, id: "F-1", title: "P", body: "", kind: "plan", state: "Plan", claim: null, plannerThreadId: "pl", items: ["F-2", "F-3"] };
+  const item: Ticket = { ...base, id: "F-2", title: "A", body: "", state: "Ready", claim: null, planId: "F-1", acceptance: ["x"] };
+  const held: Ticket = { ...item, id: "F-3", state: "Build", claim: { station: "build", threadId: "w", since: 0, heartbeatAt: Date.now(), nudgedAt: null } };
+  await bb.storage.kv.set("board", { nextId: 4, tickets: [plan, item, held] } satisfies Board);
+  await plugin(bb);
+  const call = harness.behavior.callRpc;
+  assert.deepEqual(await call("edit", { id: "F-2", title: "A2", acceptance: ["x", "y"], notify: true }), { state: "Ready", notified: "pl" });
+  const msg = JSON.stringify(sent.find((m) => m.threadId === "pl")?.input);
+  assert.match(msg, /edited F-2 directly/);
+  assert.match(msg, /title:\\n- A\\n\+ A2/);
+  assert.match(msg, /acceptance:\\n- x\\n\+ x\\n\+ y/);
+  sent.length = 0;
+  assert.deepEqual(await call("edit", { id: "F-2", title: "A3", notify: false }), { state: "Ready", notified: null });
+  assert.equal(sent.length, 0);
+  await assert.rejects(call("edit", { id: "F-3", title: "B", notify: true }), /held by/);
+  assert.equal(sent.length, 0);
+  const t = (await readBoard(bb.storage.kv)).tickets.find((x) => x.id === "F-2")!;
+  assert.deepEqual(t.history?.map((h) => [h.by, h.field]), [["human", "title"], ["human", "acceptance"], ["human", "title"]]);
 });

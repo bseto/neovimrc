@@ -5,6 +5,7 @@ import { definePluginApp, Markdown, ThreadChat, useBbNavigate, useRealtime, useR
 import type { FactoryState, Output, rpcContract, Ticket } from "./server";
 import type { ChangeBy, ChangeField } from "./lib/factory";
 import { Button } from "@/components/ui/button";
+import { Checkbox } from "@/components/ui/checkbox";
 import { Icon } from "@/components/ui/icon";
 import { Input } from "@/components/ui/input";
 import { cn } from "@/lib/utils";
@@ -189,6 +190,44 @@ function EditForm({ t, act, done }: { t: Ticket; act: Actions; done: () => void 
       <div className="flex gap-1.5">
         <Button type="submit" size="sm" variant="secondary" className="flex-1">Save</Button>
         <Button type="button" size="sm" variant="ghost" onClick={done}>Cancel</Button>
+      </div>
+    </form>
+  );
+}
+
+/** The ticket window's direct edit: title, description, criteria. Skips the planner, so it warns and can send the planner the diff. */
+function DirectEdit({ t, planner, rpc, report, refetch, done }: { t: Ticket; planner: boolean; rpc: Rpc; report: (e: unknown) => void; refetch: () => void; done: () => void }) {
+  const [f, setF] = useState({ title: t.title, body: t.body, acceptance: (t.acceptance ?? []).join("\n") });
+  const [notify, setNotify] = useState(true);
+  const [saving, setSaving] = useState(false);
+  const field = (k: keyof typeof f) => ({ id: `de-${k}`, value: f[k], onChange: (e: { target: { value: string } }) => setF({ ...f, [k]: e.target.value }) });
+  const box = "w-full border border-input bg-background/40 px-3 py-2.5 text-[13px] leading-relaxed focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring";
+  const label = "text-[12px] text-muted-foreground";
+  const save = (e: FormEvent) => {
+    e.preventDefault();
+    setSaving(true);
+    rpc.call("edit", { id: t.id, title: f.title, body: f.body, acceptance: f.acceptance.split("\n"), notify: planner && notify }).then(() => { refetch(); done(); }, report).finally(() => setSaving(false));
+  };
+  return (
+    <form className="flex flex-col gap-3" onSubmit={save}>
+      <div role="note" className="flex flex-col gap-2 border border-dashed px-3 py-2.5 text-[12px] leading-relaxed" style={{ borderColor: "var(--fx-needs)" }}>
+        <p><span className="font-semibold" style={{ color: "var(--fx-needs)" }}>Not recommended.</span> Direct edits skip the planner, so it will not know why the ticket changed. For changes to scope or approach, ask in the chat instead.</p>
+        {planner ? (
+          <label className="flex items-center gap-2">
+            <Checkbox checked={notify} onCheckedChange={(v) => setNotify(v === true)} className="data-[state=checked]:border-[#7aa2f7] data-[state=checked]:bg-[#7aa2f7]" />
+            Tell the planner what I changed when I save
+          </label>
+        ) : null}
+      </div>
+      <label htmlFor="de-title" className={label}>Title</label>
+      <input required className={box} {...field("title")} />
+      <label htmlFor="de-body" className={label}>Description</label>
+      <textarea rows={5} className={box} {...field("body")} />
+      <label htmlFor="de-acceptance" className={label}>Acceptance criteria · one per line</label>
+      <textarea rows={5} className={box} {...field("acceptance")} />
+      <div className="flex items-center justify-end gap-2">
+        <button type="button" className="px-3 py-1.5 text-[13px] font-bold text-muted-foreground hover:text-foreground" style={{ fontFamily: "var(--fx-head)" }} onClick={done}>Discard</button>
+        <Button type="submit" size="sm" variant="outline" className="rounded-none font-bold" style={{ fontFamily: "var(--fx-head)" }} disabled={saving}>Save edits</Button>
       </div>
     </form>
   );
@@ -928,7 +967,8 @@ function TicketWindow({ s, id, act, rpc, report, refetch, compact, open, close }
                 <h3 className={sec}>Details</h3>
                 {canEdit && !editing ? <button type="button" className="ml-auto flex items-center gap-1 text-[11px] font-semibold text-muted-foreground hover:text-foreground" onClick={() => setEditing(true)}><Icon name="Pencil" className="size-3" /> Edit directly</button> : null}
               </div>
-              {editing && canEdit ? <EditForm t={t} act={act} done={() => setEditing(false)} /> : t.body.trim() ? <div className="text-[13px] leading-relaxed"><Markdown content={t.body} /></div> : <p className="text-muted-foreground">No description.</p>}
+              {editing && canEdit ? <DirectEdit t={t} planner={(liveThread(t.plannerThreadId) ?? (plan?.state === "Plan" ? liveThread(plan.plannerThreadId) : null)) !== null} rpc={rpc} report={report} refetch={refetch} done={() => setEditing(false)} /> : <>
+              {t.body.trim() ? <div className="text-[13px] leading-relaxed"><Markdown content={t.body} /></div> : <p className="text-muted-foreground">No description.</p>}
               <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
                 <span className="fx-label text-[10px] text-muted-foreground">Acceptance criteria · Verify checks these · v{criteriaVersion(t)}</span>
                 {t.verify ? <VerifyBadge v={t.verify} now={criteriaVersion(t)} /> : null}
@@ -938,6 +978,7 @@ function TicketWindow({ s, id, act, rpc, report, refetch, compact, open, close }
                   {t.acceptance.map((a, i) => <li key={i} className="flex items-start gap-2.5 text-[13px]"><span aria-hidden className="mt-0.5 size-3.5 shrink-0 border border-[#7aa2f7]" />{a}</li>)}
                 </ul>
               ) : <p className="text-[12px] text-muted-foreground">None on this ticket.</p>}
+              </>}
             </section>
             {t.state === "Done" || t.state === "Archived" || t.state === "Dropped" ? null : (
               <section className="flex flex-col">
