@@ -517,7 +517,7 @@ function ColumnPanel({ s, stage, rpc, report, refetch }: { s: FactoryState; stag
 function BoardView({ s, now, act, showArchived, openModels, rpc, report, refetch }: { s: FactoryState; now: number; act: Actions; showArchived: boolean; openModels: (t: Target) => void; rpc: ReturnType<typeof useRpc<typeof rpcContract>>; report: (e: unknown) => void; refetch: () => void }) {
   const [panel, setPanel] = useState<string | null>(null);
   return (
-    <div className="cos-board flex h-full min-h-0 snap-x snap-mandatory items-stretch gap-3 overflow-x-auto overflow-y-hidden p-2">
+    <div className="cos-board flex h-full min-h-0 snap-x snap-mandatory items-stretch gap-2 overflow-x-auto overflow-y-hidden p-2">
       <style>{BOARD_CSS}</style>
       {(showArchived ? [...COLUMNS, "Archived" as const] : COLUMNS).map((col) => {
         const items = s.tickets.filter((t) => t.state === col || (col === "Done" && t.state === "Dropped")); // Dropped shows greyed under Done
@@ -525,7 +525,7 @@ function BoardView({ s, now, act, showArchived, openModels, rpc, report, refetch
         const count = col === "Needs human" ? `${items.length}/${s.limits.needs}` : String(items.length);
         const st = COL_STAGE[col];
         return (
-          <section key={col} aria-label={col} style={colAccent(col)} className={cn("fx-col relative flex min-h-0 shrink-0 snap-start flex-col gap-2 border border-border bg-background/60 p-2", "min-w-[170px] flex-1 basis-0", col === "Plan" && "border-dashed")}>
+          <section key={col} aria-label={col} style={colAccent(col)} className={cn("fx-col relative flex min-h-0 shrink-0 snap-start flex-col gap-2 border border-border bg-background/60 p-2", "min-w-[150px] flex-1 basis-0", col === "Plan" && "border-dashed")}>
             <Corners />
             <h2 className={"flex shrink-0 items-center gap-2 px-1"} style={{ color: "var(--cos-ac)" }}>
               <span className={"fx-label"}>{col}</span>
