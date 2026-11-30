@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { applySetting, chip, DEFAULT_MODELS, migrateVerifyModel, modelLabel, repoTagOf, resolve, type ModelSettings } from "./models.ts";
+import { applySetting, chip, DEFAULT_MODELS, jiraUrl, migrateVerifyModel, modelLabel, outputLinkLabel, repoTagOf, resolve, type ModelSettings } from "./models.ts";
 
 const cfg = (): ModelSettings => structuredClone(DEFAULT_MODELS);
 const t = { repo: "/x/elastic-consumer", projectTag: "backfill-v2" };
@@ -82,4 +82,12 @@ test("applySetting sets, clears and tidies empty levels; refuses bad values", ()
   assert.throws(() => applySetting(c, null, "column", "", "plan", "effort", null), /cannot be cleared/);
   applySetting(c, null, "column", "", "plan", "effort", "medium");
   assert.equal(c.column.plan.effort, "medium");
+});
+
+test("an output link names the kind it opens", () => {
+  assert.deepEqual(["commit", "report", "doc", "pr", "jira"].map(outputLinkLabel), ["View commit", "Open report", "Open doc", "Open PR", "Open Jira"]);
+});
+
+test("jiraUrl links a key to its issue", () => {
+  assert.equal(jiraUrl("DB-123"), "https://stackadapt.atlassian.net/browse/DB-123");
 });

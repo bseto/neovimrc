@@ -12,7 +12,7 @@ import { Input } from "@/components/ui/input";
 import { cn } from "@/lib/utils";
 import { archivedFrom, artifactIndex, criteriaVersion, stampAt, toDo } from "./lib/stamp";
 import { blockedBy } from "./lib/deps";
-import { chip, designOf, EFFORTS, MODELS, modelLabel, projectKey, repoTagOf, resolve, STAGE_LABEL, STAGES } from "./lib/models";
+import { chip, designOf, EFFORTS, jiraUrl, MODELS, modelLabel, outputLinkLabel, projectKey, repoTagOf, resolve, STAGE_LABEL, STAGES } from "./lib/models";
 import type { Stage } from "./lib/models";
 import { clampBox, defaultBox, MIN_H, MIN_W, parseBox } from "./lib/chatbox";
 import type { Box } from "./lib/chatbox";
@@ -322,12 +322,13 @@ function TicketCard({ t, s, now, act, openTicket }: { t: Ticket; s: FactoryState
       className={cn("cos-card relative flex min-w-0 shrink-0 flex-col gap-2 border border-border bg-card text-xs hover:border-ring", t.state === "Done" && !open ? "p-2" : "p-3", live && "cos-pulse", t.state === "Dropped" && "opacity-50")}
     >
       <Corners />
+      {t.jira ? <JiraLink k={t.jira} className={cn("absolute z-10 text-[10px]", t.state === "Done" && !open ? "right-2 top-2" : "right-3 top-3")} /> : null}
       <button type="button" aria-haspopup="dialog" onClick={() => openTicket(t.id)} className="flex min-w-0 flex-col gap-1 text-left">
         <span className="flex w-full min-w-0 items-center gap-1.5">
           <span className="fx-mono shrink-0 text-[11px] text-muted-foreground">{t.id}</span>
           <span className="fx-tag shrink-0">{t.kind ?? "code"}</span>
           <span className="flex-1" />
-          {t.jira ? <span className="fx-mono shrink-0 bg-secondary px-1.5 text-[10px]">{t.jira}</span> : null}
+          {t.jira ? <span aria-hidden className="fx-mono invisible shrink-0 px-1.5 text-[10px]">{t.jira}</span> : null}
         </span>
         <span className="fx-title fx-ctitle w-full" style={{ color: "var(--cos-ac)" }}>{t.title}</span>
         {t.state === "Done" && !open ? null : (
@@ -361,7 +362,7 @@ function TicketCard({ t, s, now, act, openTicket }: { t: Ticket; s: FactoryState
         <button type="button" aria-expanded={open} aria-label={open ? "Hide card details" : "Show card details"} className="ml-auto px-1 text-muted-foreground hover:text-foreground" onClick={() => setOpen(!open)}>{open ? "▴" : "▾"}</button>
       </div>
       {t.claim ? <div className="fx-bar" title={`${t.claim.station} station`}><i style={{ width: `${({ plan: 33, build: 66, verify: 100 } as const)[t.claim.station]}%` }} /></div> : null}
-      {art >= 0 && (t.state === "Done" || t.state === "Archived") ? <OutputLink t={t} i={art} act={act} label="Open artifact" /> : null}
+      {art >= 0 && (t.state === "Done" || t.state === "Archived") ? <OutputLink t={t} i={art} act={act} label={outputLinkLabel(t.outputs[art].kind)} /> : null}
       {t.outputs.length && !(t.state === "Done" && !open) ? (
         <div className="flex min-w-0 flex-wrap items-center gap-1">
           {t.outputs.map((o, i) => (
@@ -450,6 +451,11 @@ type Target = { kind: "column"; stages: Stage[]; title: string } | { kind: "repo
 /** The stage a ticket's column maps to; Ready tickets will start Build. Other columns have no setting. */
 const stageOf = (t: Ticket): Stage | null => ({ Plan: "plan", Ready: "build", Build: "build", Verify: "verify", Shipping: "ship" } as Record<string, Stage>)[t.state] ?? null;
 const SELECT = "min-h-8 w-full rounded-md border border-input bg-background px-2 py-1 text-xs";
+
+/** A ticket's Jira key as a link to the issue, in a new tab. */
+const JiraLink = ({ k, className }: { k: string; className?: string }) => (
+  <a href={jiraUrl(k)} target="_blank" rel="noreferrer" title={`Open ${k} in Jira`} className={cn("fx-mono shrink-0 bg-secondary px-1.5 text-primary hover:underline", className)} onClick={(e) => e.stopPropagation()}>{k}</a>
+);
 
 /** A link to one output: a web link opens in the browser; a file or commit opens the in-board viewer. */
 function OutputLink({ t, i, act, label }: { t: Ticket; i: number; act: Actions; label: string }) {
@@ -1019,7 +1025,7 @@ function TicketWindow({ s, id, act, rpc, report, refetch, compact, open, items, 
           <div className="flex min-w-0 flex-1 flex-col gap-2">
             <div className="flex min-w-0 flex-wrap items-center gap-2 text-[11px]">
               <span className="fx-mono text-muted-foreground">{t.id}</span>
-              {t.jira ? <span className="fx-mono bg-secondary px-1.5 py-0.5">{t.jira}</span> : null}
+              {t.jira ? <JiraLink k={t.jira} className="py-0.5" /> : null}
               <span className="border px-1.5 py-0.5" style={{ color: "var(--cos-ac)", borderColor: "var(--cos-ac)" }}>{t.state}{ready ? ` · #${queuePos(t, s)} in queue` : ""}</span>
               <span className="inline-flex border border-input">
                 <span className="px-1.5 py-0.5">{repoTagOf(t)}</span>

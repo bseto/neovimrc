@@ -95,3 +95,10 @@ export function applySetting(
   if (scope === "ticket" && Object.keys(stages).length === 0) delete ticket!.models;
   if (scope !== "ticket") { const m = scope === "repo" ? cfg.repos : cfg.projects; if (Object.keys(m[key]).length === 0) delete m[key]; }
 }
+
+/** The text of a link to one output: it names what the link opens. */
+export const outputLinkLabel = (kind: string): string =>
+  ({ commit: "View commit", report: "Open report", doc: "Open doc", pr: "Open PR", jira: "Open Jira" } as Record<string, string>)[kind] ?? "Open output";
+
+/** The Jira issue page for a key such as DB-123. */
+export const jiraUrl = (key: string): string => `https://stackadapt.atlassian.net/browse/${encodeURIComponent(key.trim())}`;
