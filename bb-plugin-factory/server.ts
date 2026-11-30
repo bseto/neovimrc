@@ -11,7 +11,7 @@ import {
   ACTIONS, chatTargets, activeCount, addBatch, DEFAULT_CHECK, isCode, MASKED, addOutput, addPlanTickets, docsProject, applyStall, archiveDue, NUDGE_GRACE_MS, type Probe, stallAction, stallDue, claim, decide, held, heartbeat, insideRoot, isFinal, makeSummary, markOutput, MOVE_TO, moveTicket, prioritize, startNow, DEFAULT_POOL, NEEDS_LIMIT, nextDispatches, nextPull, plannersDue, planOf, plannerBrief, PLAN_NOTE_LINES, isPlanner, settlePlans, OUTPUT_KINDS, proposePlan, askPlanner, answerWorker, setDrafts, editDraft, markReady, raiseNeeds, workerNeeds, REASONS, reject, setArchived,
   KINDS, serialStore, settle, STATES, startState, stationFor, submit, waitsOn,
   type Action, type BatchItem, type Board, type Evidence, type Kind, type Option, type Output, type Reason, type State, type Ticket,
-  recordChange, checkDesign, humanChat, proposeEdit, applyProposal, dismissProposal, bodyWithChecks,
+  recordChange, checkDesign, humanChat, proposeEdit, applyProposal, dismissProposal, bodyWithChecks, setCriterion, MAX_REASON,
 } from "./lib/factory.ts";
 import { assertReadOnlyGh, readPr, watchPr, type PrRead } from "./lib/shipping.ts";
 import { blockedBy, checkDeps, graphText, parseDeps } from "./lib/deps.ts";
@@ -229,6 +229,7 @@ const usage = `Usage:
   bb factory submit <id> --note <handoff> --headline "<Done|To do|Waiting on X|Failed>: <one sentence>" [--bullet <fact>]...(max 4)
                                            worker: pass the station gate; the note is for the next worker, the headline and bullets for the human
   bb factory reject <id> --note <why> [--headline ... --bullet ...]  verifier: send back to the builder as rework
+  bb factory criterion <id> <n> pass|fail --reason "<one line>"  verifier only: verdict for acceptance line n (max ${MAX_REASON} chars); submit needs all pass
   bb factory needs <id> --kind <${REASONS.join("|")}> --question "<ends with ?>" --why "<1-2 sentences>" --where "<done and blocked>"
                     --option "<label> | <what happens next> | <Ready|Build|Verify>[ | <${ACTIONS.join("|")}>]"... [--step <how-to>]...
                     --headline "<Done|To do|Waiting on X|Failed>: <one sentence>" [--bullet <fact>]...(max 4)
@@ -967,6 +968,7 @@ export default async function plugin(bb: BbPluginApi) {
       { name: "evidence", summary: "Record a finished tool call from your own thread as evidence", usage: "bb factory evidence <id> --cmd <command>" },
       { name: "submit", summary: "Pass the station gate", usage: `bb factory submit <id> --note <handoff> --headline "<Done|To do|Waiting on X|Failed>: <one sentence>" [--bullet <fact>]...(max 4)` },
       { name: "reject", summary: "Verifier: send back as rework", usage: "bb factory reject <id> --note <why> [--headline <text> --bullet <fact>...]" },
+      { name: "criterion", summary: "Verifier only: pass or fail one acceptance criterion with a reason", usage: `bb factory criterion <id> <n> pass|fail --reason "<one line>"` },
       { name: "needs", summary: "Raise a Needs human card", usage: `bb factory needs <id> --kind <${REASONS.join("|")}> --ask <text> --option "<label>:<state>"... --next <text> --headline "<Done|To do|Waiting on X|Failed>: <one sentence>" [--bullet <fact>]...(max 4)` },
       { name: "ask", summary: "Worker: ask the ticket's planner a question", usage: `bb factory ask <id> --question "<ends with ?>" --why <text>` },
       { name: "answer", summary: "Planner only: answer the worker on an item", usage: `bb factory answer <id> --text <answer>` },
@@ -1166,6 +1168,13 @@ export default async function plugin(bb: BbPluginApi) {
             }).catch((e) => ((reloading = false), Promise.reject(e)));
             if (own) reloadSoon();
             return ok(t, `${t.id} -> ${t.state}${t.rework ? " (rework for the builder)" : ""}. Your claim is released; you are done with ${t.id}.`);
+          }
+          case "criterion": {
+            const f = flags(args, ["reason"]);
+            const [n, verdict] = f.rest;
+            if (!id || !n || !verdict || f.rest.length > 2) break;
+            const v = await store.ticket(id, (t) => setCriterion(t, ctx.threadId, Number(n), verdict, f.one("reason"), now));
+            return ok(v, `${id.toUpperCase()} criterion ${n}: ${verdict} recorded.`);
           }
           case "needs": {
             if (!id) break;

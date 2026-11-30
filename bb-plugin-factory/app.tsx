@@ -1048,7 +1048,16 @@ function TicketWindow({ s, id, act, rpc, report, refetch, compact, open, items, 
               </div>
               {t.acceptance?.length ? (
                 <ul className="flex flex-col gap-2">
-                  {t.acceptance.map((a, i) => <li key={i} className="flex items-start gap-2.5 text-[13px]"><span aria-hidden className="mt-0.5 size-3.5 shrink-0 border border-[#7aa2f7]" />{a}</li>)}
+                  {t.acceptance.map((a, i) => {
+                    const v = t.verify?.criteria?.[i];
+                    const c = v ? (v.pass ? "var(--fx-done)" : "var(--cos-c-bad)") : "#7aa2f7";
+                    return (
+                      <li key={i} className="flex items-start gap-2.5 text-[13px]">
+                        <span role="img" aria-label={v ? (v.pass ? "pass" : "fail") : "not checked"} className="mt-0.5 grid size-3.5 shrink-0 place-items-center border text-[10px] font-bold leading-none" style={{ borderColor: c, color: c }}>{v ? (v.pass ? "✓" : "✗") : null}</span>
+                        <span className="min-w-0 break-words">{a}{v ? <span className="block text-[12px]" style={{ color: c }}>{v.pass ? "Pass" : "Fail"}: <span className="text-muted-foreground">{v.reason}</span></span> : null}</span>
+                      </li>
+                    );
+                  })}
                 </ul>
               ) : <p className="text-[12px] text-muted-foreground">None on this ticket.</p>}
               </>}

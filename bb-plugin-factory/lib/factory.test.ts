@@ -4,7 +4,7 @@ import { mkdtemp, mkdir, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { artifactIndex, criteriaVersion, stampAt, toDo } from "./stamp.ts";
-import { activeCount, addBatch, chatTargets, humanChat, addOutput, addPlanTickets, ticketKey, TICKET_MAX_BYTES, MASKED, applyStall, archiveDue, proposePlan, askPlanner, answerWorker, setDrafts, editDraft, markReady, missingHeadings, startNow, planParts, bodyWithChecks, startState, claim, decide, DROP, insideRoot, makeSummary, markOutput, moveTicket, nextDispatches, nextPull, plannersDue, planOf, plannerBrief, settlePlans, prioritize, raiseNeeds, workerNeeds, reject, serialStore, setArchived, settle, stallAction, stallDue, heartbeat, NUDGE_GRACE_MS, submit, waitsOn, recordChange, proposeEdit, applyProposal, dismissProposal, type Board, type Ticket } from "./factory.ts";
+import { activeCount, addBatch, chatTargets, humanChat, addOutput, addPlanTickets, ticketKey, TICKET_MAX_BYTES, MASKED, applyStall, archiveDue, proposePlan, askPlanner, answerWorker, setDrafts, editDraft, markReady, missingHeadings, startNow, planParts, bodyWithChecks, startState, claim, decide, DROP, insideRoot, makeSummary, markOutput, moveTicket, nextDispatches, nextPull, plannersDue, planOf, plannerBrief, settlePlans, prioritize, raiseNeeds, workerNeeds, reject, setCriterion, serialStore, setArchived, settle, stallAction, stallDue, heartbeat, NUDGE_GRACE_MS, submit, waitsOn, recordChange, proposeEdit, applyProposal, dismissProposal, type Board, type Ticket } from "./factory.ts";
 
 const ticket = (): Ticket => ({
   id: "F-1", title: "t", body: "", jira: null, repo: "/r", projectId: "p", state: "Ready", claim: null,
@@ -865,4 +865,46 @@ test("design: a draft and a propose item pass their https link to the new ticket
   const b2: Board = { nextId: 5, tickets: [t] };
   addPlanTickets(b2, t, 2);
   assert.equal(b2.tickets[1].design, sec);
+});
+
+test("criterion verdicts: only the verifier records them; bad n, verdict or reason refused", () => {
+  const t = ticket();
+  t.acceptance = ["one", "two"];
+  claim(t, "b", 1);
+  assert.throws(() => setCriterion(t, "b", 1, "pass", "ok", 1), /only the verifier/); // the builder at Build
+  run(t, "b", 0, 2);
+  submit(t, "b", "n", 3);
+  claim(t, "v", 4);
+  assert.throws(() => setCriterion(t, "b", 1, "pass", "ok", 5), /only the thread that holds/);
+  assert.throws(() => setCriterion(t, "x", 1, "pass", "ok", 5), /only the thread that holds/);
+  assert.throws(() => setCriterion(t, "v", 0, "pass", "ok", 5), /1 to 2/);
+  assert.throws(() => setCriterion(t, "v", 3, "pass", "ok", 5), /1 to 2/);
+  assert.throws(() => setCriterion(t, "v", 1, "maybe", "ok", 5), /pass or fail/);
+  assert.throws(() => setCriterion(t, "v", 1, "pass", "  ", 5), /--reason/);
+  assert.throws(() => setCriterion(t, "v", 1, "pass", "x".repeat(201), 5), /--reason/);
+  setCriterion(t, "v", 2, "fail", "test missing", 5);
+  setCriterion(t, "v", 1, "pass", "test at line 9", 6);
+  assert.deepEqual(t.verify?.criteria, [{ pass: true, reason: "test at line 9" }, { pass: false, reason: "test missing" }]);
+  assert.match(bodyWithChecks(t), /- one \[pass: test at line 9\]\n- two \[fail: test missing\]/);
+});
+
+test("criterion verdicts: submit needs all pass; reject needs none; a new Verify run clears them", () => {
+  const t = verifying();
+  t.acceptance = ["one", "two"];
+  addOutput(t, "v", "commit", "abc", "", 6);
+  assert.throws(() => submit(t, "v", "", 7), /open or failed: 1, 2/);
+  setCriterion(t, "v", 1, "pass", "ok", 7);
+  setCriterion(t, "v", 2, "fail", "broken", 7);
+  assert.throws(() => submit(t, "v", "", 7), /open or failed: 2/);
+  reject(t, "v", "two fails", 8); // reject needs no full set
+  claim(t, "b", 9);
+  run(t, "b", 0, 10);
+  submit(t, "b", "n", 11);
+  claim(t, "v2", 12);
+  assert.equal(t.verify?.criteria, undefined); // the new run starts with no verdicts
+  run(t, "v2", 0, 13);
+  addOutput(t, "v2", "commit", "abc", "", 13);
+  setCriterion(t, "v2", 1, "pass", "ok", 14);
+  setCriterion(t, "v2", 2, "pass", "fixed", 14);
+  assert.equal(submit(t, "v2", "", 15), "Shipping");
 });

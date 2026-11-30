@@ -90,8 +90,11 @@ export type Ticket = {
   /** Changes to the fields Verify depends on, oldest first. Missing on old tickets. */
   history?: Change[];
   /** The criteria version the newest Verify run checks, and its verdict once it ends. */
-  verify?: { version: number; at: number; verdict?: "passed" | "rejected" };
+  verify?: { version: number; at: number; verdict?: "passed" | "rejected";
+    /** One verdict per acceptance line, by index; null until the verifier records it. */
+    criteria?: (Verdict | null)[] };
 };
+export type Verdict = { pass: boolean; reason: string };
 export type ChangeBy = "board" | "Foreman" | "CoS" | "planner" | "worker" | "human" | "foreman"; // "human" and "foreman": entries stored before F-63
 export type ChangeField = "title" | "description" | "acceptance" | "dependsOn" | "models" | "design";
 export type Change = { at: number; by: ChangeBy; field: ChangeField; before: string; after: string; approvedBy?: string };
@@ -210,6 +213,8 @@ export function submit(t: Ticket, threadId: string | undefined, handoff: string,
     if (c.threadId === t.builderThreadId) throw new Error(`${t.id}: the builder thread cannot verify its own work.`);
     if (t.outputs.length === 0) throw new Error(`${t.id}: record at least one output first: "bb factory output ${t.id} <pr|report|doc|commit|jira|none> <link>" (none needs --reason).`);
     if (isCode(t) && !t.outputs.some((o) => o.kind === "commit" || o.kind === "pr")) throw new Error(`${t.id}: a code ticket needs a commit or pr output to leave Verify.`);
+    const open = (t.acceptance ?? []).map((_, i) => i).filter((i) => !t.verify?.criteria?.[i]?.pass);
+    if (open.length) throw new Error(`${t.id}: every criterion needs a pass verdict first; open or failed: ${open.map((i) => i + 1).join(", ")}. Run "bb factory criterion ${t.id} <n> pass|fail --reason \"<one line>\"", or reject.`);
     if (isCode(t) && latest(t, c)?.sha?.endsWith("+dirty")) throw new Error(`${t.id}: the check ran on a dirty tree. Commit the work, then run the check again on the clean commit.`);
     t.state = t.kind === "research" || t.outputs.every((o) => o.final) ? "Done" : "Shipping"; // research skips Shipping
     if (t.verify) t.verify.verdict = "passed";
@@ -220,6 +225,23 @@ export function submit(t: Ticket, threadId: string | undefined, handoff: string,
   t.needsInRow = 0;
   note(t, now, `${c.station} passed by ${c.threadId} -> ${t.state}`);
   return t.state;
+}
+
+export const MAX_REASON = 200;
+/** The verifier records pass or fail for acceptance line n (1-based) with a one-line reason. */
+export function setCriterion(t: Ticket, threadId: string | undefined, n: number, verdict: string, reason: string, now: number): Verdict {
+  const c = holder(t, threadId);
+  if (c.station !== "verify") throw new Error(`${t.id}: only the verifier records criterion verdicts.`);
+  const len = t.acceptance?.length ?? 0;
+  if (!Number.isInteger(n) || n < 1 || n > len) throw new Error(`${t.id}: criterion must be 1 to ${len}; you gave ${n}.`);
+  if (verdict !== "pass" && verdict !== "fail") throw new Error(`${t.id}: verdict must be pass or fail.`);
+  const r = reason.replace(/\s+/g, " ").trim();
+  if (r === "" || r.length > MAX_REASON) throw new Error(`${t.id}: --reason must be one line of 1 to ${MAX_REASON} characters (you gave ${r.length}).`);
+  t.verify ??= { version: criteriaVersion(t), at: now };
+  const v = { pass: verdict === "pass", reason: r };
+  t.verify.criteria = Array.from({ length: len }, (_, i) => (i === n - 1 ? v : t.verify?.criteria?.[i] ?? null));
+  note(t, now, `criterion ${n} ${verdict} by ${c.threadId}: ${r}`);
+  return v;
 }
 
 /** The verifier sends the ticket back; the old builder thread gets it as rework. */
@@ -483,8 +505,9 @@ export function planParts(text: string): { body: string; acceptance: string[] } 
 }
 
 /** A ticket body with its acceptance criteria, for workers (bb factory show) and the planner brief. */
-export const bodyWithChecks = (t: { body: string; acceptance?: string[] }): string =>
-  t.acceptance?.length ? `${t.body}${t.body ? "\n\n" : ""}Acceptance checks:\n${t.acceptance.map((a) => `- ${a}`).join("\n")}` : t.body;
+export const bodyWithChecks = (t: { body: string; acceptance?: string[]; verify?: Ticket["verify"] }): string =>
+  t.acceptance?.length ? `${t.body}${t.body ? "\n\n" : ""}Acceptance checks:\n${t.acceptance.map((a, i) => `- ${a}${verdictText(t.verify?.criteria?.[i])}`).join("\n")}` : t.body;
+const verdictText = (v: Verdict | null | undefined) => (v ? ` [${v.pass ? "pass" : "fail"}: ${v.reason}]` : "");
 
 /** Changes the start order of Ready tickets: nextDispatches takes them in board order. `before` null puts it first. */
 export function prioritize(b: Board, id: string, before: string | null, now: number, by: string): void {
