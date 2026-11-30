@@ -4,7 +4,7 @@ import { mkdtemp, mkdir, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { artifactIndex, stampAt } from "./stamp.ts";
-import { addOutput, addPlanTickets, HUMAN_ONLY, MASKED, applyStall, archiveDue, proposePlan, startState, claim, decide, DROP, insideRoot, makeSummary, markOutput, nextDispatches, raiseNeeds, workerNeeds, reject, serialStore, setArchived, settle, stallStep, submit, waitsOn, type Board, type Ticket } from "./factory.ts";
+import { addOutput, addPlanTickets, HUMAN_ONLY, MASKED, applyStall, archiveDue, proposePlan, startState, claim, decide, DROP, insideRoot, makeSummary, markOutput, nextDispatches, raiseNeeds, workerNeeds, reject, serialStore, setArchived, settle, stallAction, stallDue, heartbeat, NUDGE_GRACE_MS, submit, waitsOn, type Board, type Ticket } from "./factory.ts";
 
 const ticket = (): Ticket => ({
   id: "F-1", title: "t", body: "", jira: null, repo: "/r", projectId: "p", state: "Ready", claim: null,
@@ -181,29 +181,64 @@ test("claims are compare-and-set, even when two land at once", async () => {
   assert.equal(board.tickets[0].log.length, 1);
 });
 
-test("stall ladder: nudge, then requeue, then Needs human", () => {
-  const t = ticket();
+const idle = { status: "idle", toolRunning: false, newestEventAt: 0, prompt: null };
+
+test("stall check: a busy thread, a running tool or new events renew the lease", () => {
   const lease = 10;
+  for (const [probe, reason] of [[{ ...idle, status: "active" }, /thread is active/], [{ ...idle, toolRunning: true }, /tool call/], [{ ...idle, newestEventAt: 5 }, /new thread events/]] as const) {
+    const t = ticket();
+    claim(t, "b", 0);
+    assert.equal(stallDue(t, 9, lease), false);
+    assert.equal(stallDue(t, 10, lease), true);
+    const a = stallAction(t.claim!, probe);
+    assert.equal(a.step, "renew");
+    applyStall(t, a, 10);
+    assert.match(t.log.at(-1)!.text, /^still working: /);
+    assert.match(t.log.at(-1)!.text, reason);
+    assert.equal(t.claim?.heartbeatAt, 10);
+    assert.equal(stallDue(t, 19, lease), false);
+  }
+});
+
+test("stall check: an idle thread is nudged, then parked with a handoff 5m later", () => {
+  const t = ticket();
   claim(t, "b", 0);
-  assert.equal(stallStep(t, 9, lease), null);
-  assert.equal(stallStep(t, 10, lease), "nudge");
-  applyStall(t, "nudge", 10);
-  assert.equal(stallStep(t, 15, lease), null);
-  assert.equal(stallStep(t, 20, lease), "requeue");
-  applyStall(t, "requeue", 20);
+  t.evidence.push({ id: "e1", threadId: "b", station: "build", command: "npm test", exitCode: 1, sha: null, logPath: "", logHash: "", tail: "", at: 3 });
+  t.handoff = "rework: fix X";
+  applyStall(t, stallAction(t.claim!, { ...idle, status: "error" }), 10);
+  assert.equal(t.claim?.nudgedAt, 10);
+  heartbeat(t, "b", 11); // the nudge's own events do not clear the nudge
+  assert.equal(stallDue(t, 10 + NUDGE_GRACE_MS - 1, 10), false);
+  assert.equal(stallDue(t, 10 + NUDGE_GRACE_MS, 10), true);
+  assert.equal(stallAction(t.claim!, { ...idle, newestEventAt: 10 }).step, "park"); // events up to the nudge are old
+  assert.equal(stallAction(t.claim!, { ...idle, newestEventAt: 12 }).step, "renew"); // the worker answered the nudge
+  const a = stallAction(t.claim!, idle);
+  applyStall(t, a, 10 + NUDGE_GRACE_MS);
   assert.equal(t.state, "Ready");
   assert.equal(t.claim, null);
-  claim(t, "b2", 30);
-  applyStall(t, stallStep(t, 50, lease)!, 50);
-  assert.equal(t.attempts, 2);
-  claim(t, "b3", 60);
-  assert.equal(stallStep(t, 80, lease), "needs-human");
-  applyStall(t, "needs-human", 80);
+  assert.equal(t.parked, true);
+  assert.equal(t.rework, false);
+  assert.match(t.handoff, /Parked: the build worker went quiet/);
+  assert.match(t.handoff, /last `npm test` exit 1/);
+  assert.match(t.handoff, /Earlier handoff: rework: fix X/);
+  assert.match(t.log.at(-1)!.text, /parked and archived b: still idle 5m after the nudge/);
+  assert.deepEqual(nextDispatches({ nextId: 2, tickets: [t] }), []); // only the human starts it again
+});
+
+test("stall check: a permission prompt goes to Needs human, not parked", () => {
+  const t = ticket();
+  claim(t, "b", 0);
+  const a = stallAction(t.claim!, { ...idle, status: "active", prompt: "rm -rf dist" });
+  assert.equal(a.step, "needs-human");
+  applyStall(t, a, 10);
   assert.equal(t.state, "Needs human");
-  assert.equal(t.needs?.kind, "stuck");
-  decide(t, 0, 90);
-  assert.equal(t.state, "Ready");
-  assert.equal(t.attempts, 0);
+  assert.equal(t.parked, undefined);
+  assert.equal(t.needs?.kind, "approve-action");
+  assert.match(t.needs?.where ?? "", /Prompt: rm -rf dist/);
+  assert.equal(t.claim?.threadId, "b");
+  decide(t, 0, 20);
+  assert.equal(t.state, "Build");
+  assert.equal(t.claim?.threadId, "b");
 });
 
 test("Needs human: answer resumes the claim; options cannot jump to Done", () => {
@@ -211,7 +246,7 @@ test("Needs human: answer resumes the claim; options cannot jump to Done", () =>
   claim(t, "b", 0);
   assert.throws(() => raiseNeeds(t, { kind: "decide", ask: "a?", why: "w.", where: "x", options: [{ label: "x", to: "Done", effect: "e" }] }, 1), /target/);
   raiseNeeds(t, { kind: "decide", ask: "Which API?", why: "w.", where: "x", options: [{ label: "v2", to: "Build", effect: "e" }, { label: "v1", to: "Ready", effect: "e" }] }, 1);
-  assert.equal(stallStep(t, 1e9, 10), null); // a paused ticket never stalls
+  assert.equal(stallDue(t, 1e9, 10), false); // a paused ticket never stalls
   decide(t, 0, 2);
   assert.equal(t.state, "Build");
   assert.equal(t.claim?.threadId, "b");
@@ -322,7 +357,7 @@ test("plan: Plan tickets are dispatched and requeue to Plan", () => {
   const t = { ...ticket(), state: "Plan" as const };
   assert.deepEqual(nextDispatches({ nextId: 2, tickets: [t] }), [t.id]);
   claim(t, "p1", 0);
-  applyStall(t, "requeue", 1);
+  applyStall(t, { step: "park", reason: "idle" }, 1);
   assert.equal(t.state, "Plan");
 });
 

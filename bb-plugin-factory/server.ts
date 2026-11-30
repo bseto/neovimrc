@@ -8,8 +8,8 @@ import { basename, dirname, isAbsolute, join } from "node:path";
 import { defineRpcContract, type BbPluginApi, type ExperimentalPluginRpcHandlerContext } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import {
-  ACTIONS, activeCount, addBatch, DEFAULT_CHECK, isCode, MASKED, addOutput, addPlanTickets, docsProject, applyStall, archiveDue, claim, decide, held, heartbeat, HUMAN_ONLY, insideRoot, isFinal, makeSummary, markOutput, DEFAULT_POOL, NEEDS_LIMIT, nextDispatches, OUTPUT_KINDS, proposePlan, raiseNeeds, workerNeeds, REASONS, reject, setArchived,
-  KINDS, serialStore, settle, STATES, stallStep, startState, stationFor, submit, waitsOn,
+  ACTIONS, activeCount, addBatch, DEFAULT_CHECK, isCode, MASKED, addOutput, addPlanTickets, docsProject, applyStall, archiveDue, NUDGE_GRACE_MS, type Probe, stallAction, stallDue, claim, decide, held, heartbeat, HUMAN_ONLY, insideRoot, isFinal, makeSummary, markOutput, DEFAULT_POOL, NEEDS_LIMIT, nextDispatches, OUTPUT_KINDS, proposePlan, raiseNeeds, workerNeeds, REASONS, reject, setArchived,
+  KINDS, serialStore, settle, STATES, startState, stationFor, submit, waitsOn,
   type Action, type BatchItem, type Board, type Evidence, type Kind, type Option, type Output, type Reason, type State, type Ticket,
 } from "./lib/factory.ts";
 import { assertReadOnlyGh, readPr, watchPr, type PrRead } from "./lib/shipping.ts";
@@ -219,7 +219,7 @@ export const isDirty = (cwd: string) =>
 
 export default async function plugin(bb: BbPluginApi) {
   const settings = bb.settings.define({
-    leaseMinutes: { type: "number", label: "Lease minutes (quiet this long: nudge; twice this: requeue)", default: 20 },
+    leaseMinutes: { type: "number", label: "Lease minutes (quiet this long: check the worker thread; idle: nudge, then park 5m later)", default: 20 },
     checks: {
       type: "string",
       label: "Check command per repo (JSON: absolute repo path -> command)",
@@ -687,26 +687,52 @@ export default async function plugin(bb: BbPluginApi) {
     void store.write((b) => void b.tickets.forEach((t) => heartbeat(t, thread.id, Date.now())));
   });
 
-  // Stall ladder: nudge at one lease of silence, requeue at two, Needs human on the last attempt.
+  /** Reads the worker thread with the bb SDK. A missing thread reads as idle with no events. */
+  async function probe(threadId: string): Promise<Probe> {
+    const th = await bb.sdk.threads.get({ threadId }).catch(() => null);
+    if (th === null) return { status: "missing", toolRunning: false, newestEventAt: 0, prompt: null };
+    const [asks, newest, items] = await Promise.all([
+      bb.sdk.threads.interactions.list({ threadId }).catch(() => []),
+      bb.sdk.threads.events.list({ threadId, order: "desc", limit: "1" }).catch(() => []),
+      bb.sdk.threads.events.list({ threadId, types: ["item/started", "item/completed"], order: "desc", limit: "100" }).catch(() => []),
+    ]);
+    const done = new Set<string>();
+    let toolRunning = false;
+    for (const r of items) { // newest first: a start with no later completion is still running
+      const id = (r.data as { item?: { id?: string } }).item?.id;
+      if (id === undefined) continue;
+      if (r.type === "item/completed") done.add(id);
+      else if (!done.has(id)) toolRunning = true;
+    }
+    const ask = asks[0] as { payload?: { kind?: string; reason?: string | null; subject?: { kind?: string; command?: string; toolName?: string | null } } } | undefined;
+    const s = ask?.payload?.subject;
+    const prompt = ask === undefined ? null : [s?.command ?? s?.toolName ?? s?.kind ?? ask.payload?.kind ?? "prompt", ask.payload?.reason].filter(Boolean).join(" - ").slice(0, 300);
+    return { status: th.status, toolRunning, newestEventAt: newest[0]?.createdAt ?? 0, prompt };
+  }
+
+  // Stall check: when the lease runs out, read the worker thread first. Busy: renew. Idle: nudge, then park and archive. Prompt: Needs human.
   bb.background.service("stall-ladder", {
     async start(signal) {
       while (!signal.aborted) {
         await ensureForeman().catch((e) => bb.log.warn(`foreman: ${e}`));
         await refreshOutputs().catch((e) => bb.log.warn(`outputs: ${e}`));
         void pump();
-        const now = Date.now();
         for (const t of (await store.read()).tickets) {
-          const step = stallStep(t, now, leaseMs);
-          if (step === null || t.claim === null) continue;
-          const threadId = t.claim.threadId;
-          await store.ticket(t.id, (x) => {
-            if (x.claim?.threadId === threadId && stallStep(x, now, leaseMs) === step) applyStall(x, step, now);
+          if (!stallDue(t, Date.now(), leaseMs)) continue;
+          const c = t.claim!;
+          const a = stallAction(c, await probe(c.threadId));
+          if (a.step === "nudge") await say(c.threadId, `Factory nudge: you hold ${t.id} (${c.station}) and have been quiet for ${ago(Date.now() - c.heartbeatAt)}. Continue, or run "bb factory submit ${t.id}" or "bb factory needs ${t.id} ...". If you stay idle ${NUDGE_GRACE_MS / 60_000} more minutes, the ticket is parked.`);
+          const applied = await store.ticket(t.id, (x) => {
+            if (x.claim?.threadId !== c.threadId || x.claim.nudgedAt !== c.nudgedAt || !stallDue(x, Date.now(), leaseMs)) return false;
+            applyStall(x, a, Date.now()); // after the nudge is sent, so its own events count as before this check
+            return true;
           });
-          if (step === "nudge") {
-            await say(threadId, `Factory nudge: you hold ${t.id} (${t.claim.station}) and have been quiet for ${ago(now - t.claim.heartbeatAt)}. Continue, or run "bb factory submit ${t.id}" or "bb factory needs ${t.id} ...".`);
-          } else if (!threadId.startsWith("pending-")) {
-            await bb.sdk.threads.stop({ threadId }).catch(() => {});
+          if (!applied) continue;
+          bb.log.info(`stall check ${t.id} ${c.threadId}: ${a.step} (${a.reason})`);
+          if (a.step === "park" && !c.threadId.startsWith("pending-")) {
+            await bb.sdk.threads.archive({ threadId: c.threadId }).catch((e) => bb.log.warn(`archive ${c.threadId}: ${e}`)); // archive, never delete: history stays auditable
           }
+          if (a.step === "park" || a.step === "needs-human") tell(`${t.id}: stall check ${a.step === "park" ? "parked the ticket and archived the worker" : "sent a permission prompt to Needs human"} (${a.reason}).`);
         }
         await new Promise<void>((resolve) => {
           const timer = setTimeout(resolve, 30_000);

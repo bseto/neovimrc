@@ -776,7 +776,7 @@ function FactoryPage() {
               </button>
             ))}
           </div>
-          <span className="text-xs text-muted-foreground" title="A worker holds a lease on its ticket. The lease renews on activity. 20m quiet = nudge, 40m = park, stalls again = Needs human. Tickets move only through bb factory commands that check gates.">Stall check: nudge at {data ? Math.round(data.leaseMs / 60_000) : "–"}m quiet · Active {data?.limits.active ?? "–"}/{data?.limits.pool ?? "–"}</span>
+          <span className="text-xs text-muted-foreground" title="A worker holds a lease on its ticket. The lease renews on activity. When it runs out, the factory checks the worker thread: busy, a running tool or new events renew it. Idle: one nudge, then 5m later the ticket parks and the worker thread is archived. A permission prompt goes to Needs human. Tickets move only through bb factory commands that check gates.">Stall check at {data ? Math.round(data.leaseMs / 60_000) : "–"}m quiet · Active {data?.limits.active ?? "–"}/{data?.limits.pool ?? "–"}</span>
           <span className="ml-auto flex items-center gap-1">
             {showPool && data ? (
               <span role="group" aria-label="Agents in parallel" className="inline-flex items-center border border-input text-xs">

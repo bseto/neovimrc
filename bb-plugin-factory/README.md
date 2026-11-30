@@ -23,8 +23,12 @@ own kv, skills and memory tags.
   goes back to the old builder thread.
 - The plugin starts work by itself: free Verify tickets always, Ready tickets
   up to the pool size (max active workers; default 2; `bb factory pool <n>` or the board) and one active ticket per repo, none while 5 Needs human cards wait.
-- Lease: thread activity is the heartbeat. Quiet for one lease: nudge. Two
-  leases: requeue and stop the thread. Third stall: Needs human (`stuck`).
+- Lease: thread activity is the heartbeat. Quiet for one lease: the plugin
+  checks the worker thread. Busy, a running tool or new events: renew
+  ("still working: <reason>" in the log). Idle or errored: one nudge; still
+  idle 5m later: park the ticket with a handoff from its record and archive
+  the thread (never delete). A permission prompt: Needs human
+  (`approve-action`) with the prompt text.
 - `evidence <id> --cmd "<cmd>"` records a finished tool call from the
   worker's own thread: exit code, git SHA (`+dirty` when the tree has changes),
   log SHA-256 and log file. It refuses masked or filtered commands (`!`,

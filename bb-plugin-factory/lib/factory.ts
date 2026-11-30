@@ -27,7 +27,7 @@ export type Evidence = {
   /** True when the command is the repo's fixed check, run in the repo root. Only that passes a code ticket's gate. */
   check?: boolean;
 };
-export type Claim = { station: Station; threadId: string; since: number; heartbeatAt: number; nudgedAt: number | null };
+export type Claim = { station: Station; threadId: string; since: number; heartbeatAt: number; nudgedAt: number | null; checkedAt?: number };
 /** Things the factory may do itself when the human clicks an option. Nothing else runs. */
 export const ACTIONS = ["reload-plugin", "start-ticket", "retry-station"] as const;
 export type Action = (typeof ACTIONS)[number];
@@ -142,7 +142,8 @@ function holder(t: Ticket, threadId: string | undefined): Claim {
 export function heartbeat(t: Ticket, threadId: string, now: number): boolean {
   if (t.claim?.threadId !== threadId || t.state === "Needs human") return false;
   t.claim.heartbeatAt = now;
-  t.claim.nudgedAt = null;
+  // After a nudge only the stall check clears it: the nudge message itself makes thread events.
+  if (t.claim.nudgedAt === null) t.claim.checkedAt = now;
   return true;
 }
 
@@ -376,41 +377,64 @@ export const HUMAN_ONLY: Record<string, string> = {
   mark: "Refused: mark outputs on the Factory board.",
 };
 
-export type StallStep = "nudge" | "requeue" | "needs-human" | null;
-export const MAX_ATTEMPTS = 3;
+/** What the worker thread looks like now, read with the bb SDK. `prompt` is the text of a pending permission prompt. */
+export type Probe = { status: string; toolRunning: boolean; newestEventAt: number; prompt: string | null };
+export type StallAction = { step: "renew" | "nudge" | "park" | "needs-human"; reason: string; prompt?: string };
+export const NUDGE_GRACE_MS = 5 * 60_000;
 
-/** The ladder: quiet for one lease, nudge; for two leases, requeue; on the last attempt, Needs human. */
-export function stallStep(t: Ticket, now: number, leaseMs: number): StallStep {
+/** Time to look at the worker: quiet for one lease, or the nudge grace ran out. */
+export function stallDue(t: Ticket, now: number, leaseMs: number): boolean {
   const c = t.claim;
-  if (c === null || (t.state !== "Plan" && t.state !== "Build" && t.state !== "Verify")) return null;
-  const quiet = now - c.heartbeatAt;
-  if (quiet >= 2 * leaseMs) return t.attempts + 1 >= MAX_ATTEMPTS ? "needs-human" : "requeue";
-  if (quiet >= leaseMs && c.nudgedAt === null) return "nudge";
-  return null;
+  if (c === null || (t.state !== "Plan" && t.state !== "Build" && t.state !== "Verify")) return false;
+  return c.nudgedAt === null ? now - c.heartbeatAt >= leaseMs : now - c.nudgedAt >= NUDGE_GRACE_MS;
 }
 
-export function applyStall(t: Ticket, step: Exclude<StallStep, null>, now: number): void {
+/** Confirm a real stall before acting: a busy thread, a running tool or new events renew the lease. */
+export function stallAction(c: Claim, p: Probe): StallAction {
+  if (p.prompt !== null) return { step: "needs-human", reason: "waits on a permission prompt", prompt: p.prompt };
+  if (p.status === "active" || p.status === "starting") return { step: "renew", reason: `thread is ${p.status}` };
+  // shortcut: an idle thread with a started-but-unfinished tool item counts as busy; an interrupted run can leave one behind until the next turn.
+  if (p.toolRunning && p.status !== "error") return { step: "renew", reason: "a tool call is still running" };
+  if (p.newestEventAt > (c.checkedAt ?? c.heartbeatAt)) return { step: "renew", reason: "new thread events since the last check" };
+  return c.nudgedAt === null ? { step: "nudge", reason: `thread is ${p.status} with no new events` } : { step: "park", reason: `still ${p.status} ${NUDGE_GRACE_MS / 60_000}m after the nudge` };
+}
+
+/** What the next worker needs, from the ticket's own record. */
+function stallHandoff(t: Ticket, c: Claim): string {
+  const last = t.evidence.at(-1);
+  return [
+    `Parked: the ${c.station} worker went quiet and was archived. Start again from the record below.`,
+    `Evidence: ${last ? `${t.evidence.length} run(s); last \`${last.command}\` exit ${last.exitCode}` : "none"}.`,
+    `Outputs: ${t.outputs.map((o) => `${o.kind} ${o.link}`).join(", ") || "none"}.`,
+    ...(t.handoff ? [`Earlier handoff: ${t.handoff}`] : []),
+  ].join("\n");
+}
+
+export function applyStall(t: Ticket, a: StallAction, now: number): void {
   const c = t.claim!;
-  if (step === "nudge") {
-    c.nudgedAt = now;
-    note(t, now, `nudged ${c.threadId}`);
-    return;
-  }
-  const back: State = c.station === "plan" ? "Plan" : c.station === "build" ? "Ready" : "Verify";
-  t.attempts += 1;
-  t.claim = null;
-  t.rework = false;
-  t.state = back;
-  note(t, now, `requeued after ${c.threadId} stalled (attempt ${t.attempts})`);
-  if (step === "needs-human") {
+  if (a.step === "renew") {
+    Object.assign(c, { heartbeatAt: now, nudgedAt: null, checkedAt: now });
+    note(t, now, `still working: ${a.reason}`);
+  } else if (a.step === "nudge") {
+    Object.assign(c, { nudgedAt: now, checkedAt: now });
+    note(t, now, `nudged ${c.threadId}: ${a.reason}`);
+  } else if (a.step === "park") {
+    t.handoff = stallHandoff(t, c);
+    t.state = c.station === "plan" ? "Plan" : c.station === "build" ? "Ready" : "Verify";
+    t.claim = null;
+    t.rework = false; // the next Start gets a fresh worker
+    t.parked = true;
+    note(t, now, `parked and archived ${c.threadId}: ${a.reason}`);
+  } else {
+    note(t, now, `${c.threadId} ${a.reason}: ${a.prompt}`);
     raiseNeeds(
       t,
       {
-        kind: "stuck",
-        ask: `${t.id} stalled ${t.attempts} times at ${c.station}. Retry with a fresh worker?`,
-        why: `The ${c.station} worker went quiet too many times.`,
-        where: `${c.station === "build" ? "Nothing passed Build yet" : "Build passed"}; ${c.station} is blocked. Check the last worker thread for the cause.`,
-        options: [{ label: `Retry ${c.station} now`, to: back, effect: `A fresh ${c.station} worker starts at once.`, action: "retry-station" }],
+        kind: "approve-action",
+        ask: `The ${c.station} worker waits on a permission prompt. Can you answer it in the worker thread?`,
+        why: "The worker cannot go on until someone answers its prompt.",
+        where: `${c.station} is paused. Prompt: ${a.prompt}`,
+        options: [{ label: "I answered it; continue", to: t.state, effect: `The same ${c.station} worker goes on.` }],
       },
       now,
     );

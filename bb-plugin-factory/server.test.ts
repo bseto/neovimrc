@@ -383,3 +383,27 @@ test("isDirty ignores bb-plugin-factory/*/docs; any other file is dirty", async 
   await writeFile(join(repo, "other.txt"), "x");
   assert.equal(await isDirty(repo), true);
 });
+
+test("stall service: an idle worker past the nudge grace is parked and its thread archived, not deleted", async () => {
+  const { bb, harness } = createFakePluginHost({
+    pluginId: "factory",
+    sdk: { threads: { send: async () => ({}), get: async () => ({ archivedAt: null, status: "idle" }), archive: async () => ({}), interactions: { list: async () => [] }, events: { list: async () => [] } } },
+  });
+  const t: Ticket = {
+    id: "F-1", title: "t", body: "", jira: null, repo: "/r", projectId: "p", state: "Build",
+    claim: { station: "build", threadId: "w", since: 0, heartbeatAt: 0, nudgedAt: 1, checkedAt: 1 },
+    builderThreadId: "w", rework: false, attempts: 0, handoff: "", summary: null, evidence: [], needs: null, outputs: [], log: [],
+  };
+  await bb.storage.kv.set("board", { nextId: 2, tickets: [t] } satisfies Board);
+  await bb.storage.kv.set("foremanThreadId", "fore");
+  await plugin(bb);
+  const { controller, done } = harness.runService("stall-ladder");
+  for (let i = 0; i < 100 && harness.inspection.sdk.callsTo("threads.archive").length === 0; i++) await new Promise((r) => setTimeout(r, 10));
+  controller.abort();
+  await done;
+  const after = (await bb.storage.kv.get<Board>("board"))!.tickets[0];
+  assert.equal(after.state, "Ready");
+  assert.equal(after.parked, true);
+  assert.deepEqual(harness.inspection.sdk.callsTo("threads.archive"), [[{ threadId: "w" }]]);
+  assert.equal(harness.inspection.sdk.callsTo("threads.delete").length, 0);
+});

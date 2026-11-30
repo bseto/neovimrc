@@ -14,7 +14,9 @@ is stuck and what waits for you.
 
 Each station visit gets a fresh worker thread. The ticket carries the
 context: a handoff note and evidence links. Claims are atomic and hold a
-lease. A quiet worker gets a nudge, then a requeue, then a Needs human card.
+lease. When the lease runs out, the plugin checks the worker thread. A busy
+worker keeps the lease. An idle worker gets a nudge, then the ticket parks and
+the thread is archived. A permission prompt goes to Needs human.
 
 ## For agents
 

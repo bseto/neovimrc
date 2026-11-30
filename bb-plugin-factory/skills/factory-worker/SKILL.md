@@ -22,8 +22,8 @@ message is your whole context. Do not look for other threads.
   The plugin refuses them.
 - If any check in the repo fails, the ticket fails, even if the failure is
   "not yours". Fix it, or raise a card. Never submit past a red check.
-- Your activity renews your lease. If you go quiet, the factory nudges you,
-  then requeues the ticket and stops your thread.
+- Your activity renews your lease. If you go idle, the factory nudges you
+  once. Still idle 5 minutes later: it parks the ticket and archives your thread.
 - Never edit plugin storage. Only the human answers cards, archives tickets and marks outputs
   final, on the Factory board.
 - Never use `ask-chief-of-staff` or `bb chief-of-staff ask`. Your questions go

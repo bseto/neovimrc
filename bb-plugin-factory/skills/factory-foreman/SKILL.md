@@ -38,9 +38,8 @@ When the factory asks for a handoff, save a note of 10 lines or fewer with
   A bad item or a cycle adds nothing. See the tree with `bb factory graph [<id>]`.
 - **Dispatch** only when the user says so: `bb factory dispatch <id>`.
   The plugin starts Ready tickets by itself (pool size = max active workers; change it with `bb factory pool <n>`, one active ticket per repo, no new
-  starts at 5 Needs human cards). A requeued ticket: dispatch it again only
-  when you know why it stalled. A parked ticket (a Needs human answer sent it
-  back) restarts only from the board's Start button. Tell the user to press it.
+  starts at 5 Needs human cards). A parked ticket (a Needs human answer
+  sent it back, or the stall check found its worker idle) restarts only from the board's Start button. Tell the user to press it.
 - **Report**: `bb factory list`. Use `bb factory show <id>` only for a ticket the user asks about.
 - **Rules**: when the user gives a factory rule, save it:
   `bb memory add --scope global --kind preference --tag factory-rule "<rule>"`.
