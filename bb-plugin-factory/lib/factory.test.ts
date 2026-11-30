@@ -239,6 +239,16 @@ test("a Needs human answer to Ready parks the ticket: no auto-dispatch until a h
   assert.deepEqual(nextDispatches({ nextId: 2, tickets: [t] }), []);
 });
 
+test("retry-station on a worker-raised card clears the claim and dispatches a fresh worker", () => {
+  const t = { ...ticket(), state: "Verify" as const };
+  claim(t, "v", 0);
+  raiseNeeds(t, { kind: "stuck", ask: "Stuck?", why: "w.", where: "x", options: [{ label: "Retry verify now", to: "Verify", effect: "e", action: "retry-station" }] }, 1);
+  decide(t, 0, 2);
+  assert.equal(t.state, "Verify");
+  assert.equal(t.claim, null);
+  assert.deepEqual(nextDispatches({ nextId: 2, tickets: [t] }), [t.id]);
+});
+
 test("two cards in a row with no gate pass: the freed ticket is parked", () => {
   const t = ticket();
   claim(t, "b", 0);

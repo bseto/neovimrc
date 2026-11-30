@@ -267,7 +267,7 @@ export function decide(t: Ticket, index: number, now: number): Option {
   t.needs = null;
   t.summary = null; // it said "Waiting on user"; no longer true
   t.attempts = 0;
-  if (o.to === n.from && t.claim !== null) {
+  if (o.to === n.from && t.claim !== null && o.action !== "retry-station") {
     t.claim.heartbeatAt = now;
     t.claim.nudgedAt = null;
   } else t.claim = null;
