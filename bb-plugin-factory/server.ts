@@ -210,7 +210,8 @@ const usage = `Usage:
   bb factory note [--set "<text>"]         show or set the Foreman's handoff note (max ${NOTE_LINES} lines; injected in its next session)
 
 Only the human changes model and effort settings, on the Factory board.
-Only the human answers Needs human cards, marks outputs final, reloads the plugin and clears the Foreman, on the Factory board.
+Only the board, the Foreman and the Chief of Staff answer Needs human cards (decide), mark outputs final (mark) and archive tickets. Workers are refused.
+Only the human reloads the plugin and clears the Foreman, on the Factory board.
 
 Ready tickets start by themselves (at most the pool size of active workers; set it with "bb factory pool <n>"; no new starts at ${NEEDS_LIMIT} Needs human cards).
 Verify starts after Build. Non-final outputs wait in Shipping (research tickets skip it); Done comes when all are final.`;
