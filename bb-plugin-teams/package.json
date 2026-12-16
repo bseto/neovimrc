@@ -1,0 +1,40 @@
+{
+  "name": "bb-plugin-teams",
+  "version": "0.1.0",
+  "type": "module",
+  "engines": {
+    "bb": ">=0.52",
+    "bbPluginSdk": ">=0.6.255"
+  },
+  "bb": {
+    "name": "Teams [Experimental]",
+    "description": "One coordinator chat that runs your work in parallel threads, each with its own copy of the repository.",
+    "branding": {
+      "icon": "Workflow"
+    },
+    "server": "./server.ts",
+    "app": "./app.tsx"
+  },
+  "dependencies": {
+    "@radix-ui/react-slot": "^1.5.1",
+    "zod": "^4.6.5"
+  },
+  "devDependencies": {
+    "@get-bb/plugin-sdk": "0.6.255",
+    "@types/better-sqlite3": "^9.6.0",
+    "@types/node": "^22.0.0",
+    "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0",
+    "better-sqlite3": "^13.0.3",
+    "cron-parser": "^5.5.0",
+    "hono": "^4.11.9",
+    "typescript": "^5.7.0",
+    "class-variance-authority": "^0.7.1",
+    "clsx": "^2.1.1",
+    "tailwind-merge": "^3.7.3"
+  },
+  "scripts": {
+    "test": "node --test server.test.ts lib/team.test.ts lib/scan.test.ts",
+    "typecheck": "tsc"
+  }
+}
